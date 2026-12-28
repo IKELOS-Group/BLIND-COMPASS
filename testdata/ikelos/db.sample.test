@@ -1,0 +1,7 @@
+; Synthetic fixture modelled from the blind-compass architecture spec.
+$ORIGIN sample.test.
+$TTL 300
+@ IN SOA ns.sample.test. hostmaster.sample.test. (1 3600 600 86400 300)
+@ IN NS ns.sample.test.
+ns IN A 10.110.20.10
+home IN A 10.110.20.30

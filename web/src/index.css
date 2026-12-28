@@ -1,0 +1,649 @@
+/* Use the same inputs in a checkout, an export staging directory and a source archive. */
+@import 'tailwindcss' source(none);
+@source '../index.html';
+@source './**/*.{ts,tsx}';
+
+/* Latin and latin-ext only; both are served by the daemon itself. */
+@font-face {
+  font-family: 'Inter Variable';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter Variable';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../node_modules/@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'JetBrains Mono Variable';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono Variable';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/* Semantic tokens: a light theme only has to redefine these. */
+@theme {
+  --color-bg: #070b0f;
+  --color-surface: #0c1217;
+  --color-elevated: #121a21;
+  --color-line: #1b252d;
+  --color-line-strong: #2b3a45;
+  --color-fg: #d8e3e9;
+  --color-muted: #8799a5;
+  --color-accent: #43c6d9;
+  --color-on-accent: #04181c;
+  --color-ok: #5fd08c;
+  --color-warn: #e6b450;
+  --color-bad: #ff7668;
+  --font-sans: 'Inter Variable', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 4px;
+  --text-sm: 0.875rem;
+  --text-xs: 0.8125rem;
+  --breakpoint-rail: 900px;
+  --breakpoint-side: 1100px;
+}
+
+/* Every pair used for text keeps at least 4.5:1 on bg, surface and elevated (test/wizard.test.ts). */
+html[data-theme='light'] {
+  color-scheme: light;
+  --color-bg: #f3f7f9;
+  --color-surface: #ffffff;
+  --color-elevated: #e8eff3;
+  --color-line: #d2dde3;
+  --color-line-strong: #6f838f;
+  --color-fg: #0f1c24;
+  --color-muted: #465963;
+  --color-accent: #07626f;
+  --color-on-accent: #ffffff;
+  --color-ok: #146234;
+  --color-warn: #754e00;
+  --color-bad: #ad211a;
+}
+html[data-theme='light'] dialog::backdrop {
+  background: rgb(15 28 36 / 0.45);
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-bg text-fg font-sans;
+    font-size: 14px;
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+  button,
+  select {
+    cursor: pointer;
+  }
+  button:disabled,
+  select:disabled {
+    cursor: default;
+  }
+  input:not([type='checkbox']):not([type='file']),
+  select,
+  textarea {
+    @apply bg-bg border-line-strong w-full min-w-0 rounded-md border px-2;
+    min-height: 2rem;
+  }
+  textarea {
+    @apply py-1.5;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-muted);
+  }
+  input:disabled,
+  select:disabled {
+    @apply text-muted;
+  }
+  input[type='checkbox'] {
+    width: 1rem;
+    height: 1rem;
+    flex: none;
+    accent-color: var(--color-accent);
+  }
+  input[type='file'] {
+    @apply text-muted w-full;
+    font-size: 13px;
+  }
+  input[type='file']::file-selector-button {
+    @apply border-line-strong bg-elevated text-fg mr-2 cursor-pointer rounded-md border px-3 py-1;
+  }
+  [aria-invalid='true'] {
+    @apply !border-bad;
+  }
+  h1 {
+    @apply text-base font-semibold;
+    font-size: 17px;
+  }
+  h2 {
+    @apply text-fg font-semibold;
+    font-size: 14px;
+  }
+  h3 {
+    @apply text-muted font-semibold;
+    font-size: 13px;
+  }
+  a {
+    @apply text-accent underline;
+  }
+  th {
+    @apply text-muted text-left font-normal;
+    font-size: 13px;
+  }
+  th,
+  td {
+    @apply px-2.5 py-1.5 align-top;
+  }
+  tbody tr {
+    @apply border-line border-t;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@layer components {
+  .btn {
+    @apply border-line-strong bg-elevated hover:border-accent text-fg inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-3 whitespace-nowrap no-underline disabled:cursor-default disabled:opacity-40 disabled:hover:border-line-strong;
+  }
+  .btn-primary {
+    @apply bg-accent border-accent text-on-accent hover:brightness-110 disabled:hover:border-accent font-semibold;
+  }
+  [inert] {
+    opacity: 0.6;
+  }
+  .btn-quiet {
+    @apply text-muted hover:text-fg border-transparent bg-transparent;
+  }
+  .btn-sm {
+    @apply min-h-6 px-2;
+    font-size: 13px;
+  }
+
+  input[type='checkbox'].switch {
+    @apply bg-bg border-line-strong relative cursor-pointer appearance-none rounded-full border;
+    width: 2.25rem;
+    height: 1.25rem;
+  }
+  .switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 0.875rem;
+    height: 0.875rem;
+    border-radius: 50%;
+    background: var(--color-muted);
+    transition: translate 120ms;
+  }
+  .switch:checked {
+    @apply bg-accent border-accent;
+  }
+  .switch:checked::after {
+    background: var(--color-on-accent);
+    translate: 1rem 0;
+  }
+
+  .pane {
+    @apply bg-surface flex min-h-0 min-w-0 flex-col;
+  }
+  .pane-head {
+    @apply border-line flex min-h-11 flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b px-3.5 py-1.5;
+  }
+  .card {
+    @apply bg-surface border-line overflow-hidden rounded-lg border;
+  }
+
+  /* State is a shape and a word as well as a colour. */
+  .state {
+    @apply text-muted inline-flex items-center gap-1.5 whitespace-nowrap;
+    font-size: 13px;
+  }
+  .state::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border: 1.5px solid currentColor;
+    border-radius: 50%;
+  }
+  .state-ok {
+    @apply text-ok;
+  }
+  .state-ok::before {
+    background: currentColor;
+  }
+  .state-busy {
+    @apply text-warn;
+  }
+  .state-busy::before {
+    background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+  }
+  .state-bad {
+    @apply text-bad;
+  }
+  .state-bad::before {
+    border-radius: 0;
+    background: currentColor;
+    transform: rotate(45deg);
+  }
+
+  .tabs {
+    @apply border-line flex overflow-x-auto border-b;
+    scrollbar-width: none;
+  }
+  .tab {
+    @apply text-muted min-h-11 flex-1 cursor-pointer border-b-2 border-transparent px-3 whitespace-nowrap md:flex-none;
+  }
+  .tab[aria-selected='true'] {
+    @apply border-accent text-fg bg-surface;
+  }
+
+  dialog {
+    @apply bg-surface text-fg border-line-strong m-auto max-h-[88dvh] w-[min(42rem,calc(100vw-1rem))] overflow-hidden rounded-lg border p-0;
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.65);
+  }
+  dialog.nav-drawer {
+    @apply bg-bg;
+    inset: 0 auto 0 0;
+    margin: 0;
+    height: 100dvh;
+    max-height: 100dvh;
+    width: min(18.5rem, 86vw);
+    border-radius: 0;
+    border-width: 0 1px 0 0;
+  }
+  dialog.nav-drawer[open] {
+    animation: nav-drawer-in 160ms ease-out;
+  }
+  @keyframes nav-drawer-in {
+    from { transform: translateX(-100%); }
+  }
+}
+
+@media (max-width: 899px) {
+  .btn,
+  .tab,
+  input:not([type='checkbox']):not([type='file']),
+  select {
+    min-height: 2.75rem;
+  }
+  .touch {
+    min-height: 2.75rem;
+  }
+}
+
+/* Unlayered so these beat the per-cell width utilities. */
+.table-box {
+  container-type: inline-size;
+  overflow-x: auto;
+  padding: 3px; /* room for the focus ring, which a scroll box would cut off */
+}
+
+@container (max-width: 44rem) {
+  .stack,
+  .stack tbody,
+  .stack tr,
+  .stack td,
+  .queries,
+  .queries tbody,
+  .queries td {
+    display: block;
+    width: auto;
+    min-width: 0;
+  }
+  .stack thead,
+  .queries thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .stack tr {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-md);
+    margin-bottom: 0.5rem;
+    padding: 0.25rem 0;
+  }
+  .stack td {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    overflow-wrap: anywhere;
+  }
+  .stack td > :not(button) {
+    flex: 1;
+    min-width: 0;
+  }
+  .stack td::before {
+    content: attr(data-label);
+    flex: 0 0 6rem;
+    color: var(--color-muted);
+    font-size: 13px;
+  }
+  /* The unlabelled column holds the row's remove or revoke button. */
+  .stack td[data-label=''] {
+    justify-content: flex-end;
+  }
+  .stack td[data-label='']::before {
+    display: none;
+  }
+
+  /* Query rows: name and action first, then result, then the details. */
+  .queries tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 0.5rem;
+    border-top: 1px solid var(--color-line);
+    padding: 0.375rem 0;
+  }
+  .queries td {
+    order: 4;
+    padding: 0;
+    color: var(--color-muted);
+    font-size: 13px;
+  }
+  .queries td:nth-child(3) {
+    order: 1;
+    flex: 1 1 calc(100% - 6rem);
+    color: var(--color-fg);
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+  .queries td:nth-child(7) {
+    order: 2;
+    flex: 0 0 4.5rem;
+    text-align: right;
+  }
+  .queries td:nth-child(5) {
+    order: 3;
+    flex-basis: 100%;
+    color: var(--color-fg);
+    font-size: 14px;
+  }
+  .queries td:nth-child(5).text-bad {
+    color: var(--color-bad);
+  }
+  .queries td:nth-child(6)::after {
+    content: ' ms';
+  }
+}
+
+/* The same stacking for a table of narrow columns, which fits in less. */
+@container (max-width: 36rem) {
+  .stack-sm,
+  .stack-sm tbody,
+  .stack-sm tr,
+  .stack-sm td {
+    display: block;
+    width: auto;
+    min-width: 0;
+  }
+  .stack-sm thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .stack-sm tr {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-md);
+    margin-bottom: 0.5rem;
+    padding: 0.25rem 0;
+  }
+  .stack-sm td {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    overflow-wrap: anywhere;
+  }
+  .stack-sm td > :not(button) {
+    flex: 1;
+    min-width: 0;
+  }
+  .stack-sm td::before {
+    content: attr(data-label);
+    flex: 0 0 6rem;
+    color: var(--color-muted);
+    font-size: 13px;
+  }
+  /* The unlabelled column holds the row's remove or revoke button. */
+  .stack-sm td[data-label=''] {
+    justify-content: flex-end;
+  }
+  .stack-sm td[data-label='']::before {
+    display: none;
+  }
+}
+
+/* ---- VPN & Routes ----
+   Wide: one screen of panes that scroll by themselves. Narrow: the chain and
+   problem first, then one pane at a time behind tabs. */
+.console {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  background: var(--color-line);
+  gap: 1px;
+}
+.chain-area,
+.area-chain {
+  min-width: 0;
+  background: var(--color-bg);
+}
+.chain {
+  display: grid;
+  gap: 1px;
+  background: var(--color-line);
+  border-bottom: 1px solid var(--color-line);
+}
+.chain-step {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border-left-width: 3px;
+  background-color: var(--color-bg);
+  padding: 0.35rem 0.75rem;
+}
+.chain-step.bg-bad\/10 {
+  background-color: color-mix(in srgb, var(--color-bad) 10%, var(--color-bg));
+}
+.chain-step.bg-warn\/10 {
+  background-color: color-mix(in srgb, var(--color-warn) 10%, var(--color-bg));
+}
+.chain-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.savebar {
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface);
+  padding: 0.625rem 0.875rem;
+}
+@media (max-width: 899px) {
+  .console {
+    background: var(--color-bg);
+  }
+  .console > .pane {
+    display: none;
+  }
+  .console[data-tab='servers'] > .area-servers,
+  .console[data-tab='paths'] > .area-paths,
+  .console[data-tab='events'] > .area-events {
+    display: flex;
+    flex: 1 0 auto;
+  }
+  .console > .area-settings {
+    display: flex;
+    flex: 0 0 auto;
+  }
+  .console:not([data-tab='settings']) > .area-settings > :not(.area-save) {
+    display: none;
+  }
+  .console[data-tab='settings'] > .area-settings {
+    flex: 1 0 auto;
+  }
+  .area-save {
+    margin-top: auto;
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+  }
+  .console:not([data-tab='settings']) .savebar-idle {
+    display: none;
+  }
+  .chain.chain-folded {
+    display: none;
+  }
+}
+
+@media (min-width: 900px) {
+  .area-tabs {
+    display: none;
+  }
+  .console {
+    display: grid;
+    height: 100%;
+    min-height: 0;
+    grid-template:
+      'chain  chain  chain' auto
+      'serv   paths  set' minmax(12rem, 1fr)
+      'events events set' minmax(6.5rem, 10.5rem)
+      / 13.5rem minmax(0, 1fr) 16rem;
+    overflow: auto;
+  }
+  .area-paths {
+    overflow: auto;
+  }
+  .paths-box {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 6rem;
+    max-height: min(18.5rem, 58%);
+  }
+  .paths-box > .paths-map {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .routes-box {
+    display: flex;
+    flex: 1 0 8rem;
+    flex-basis: 0;
+    flex-direction: column;
+    min-height: 8rem;
+  }
+  .routes-box > .routes-scroll {
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+  }
+  .routes-scroll thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--color-surface);
+  }
+  .area-chain {
+    grid-area: chain;
+  }
+  .area-servers {
+    grid-area: serv;
+  }
+  .area-paths {
+    grid-area: paths;
+  }
+  .area-events {
+    grid-area: events;
+  }
+  .area-settings {
+    grid-area: set;
+  }
+  .settings-scroll {
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+  }
+  .chain {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .chain-step {
+    flex-direction: column;
+    gap: 0;
+    border-left-width: 0;
+    border-top-width: 3px;
+  }
+}
+/* One screen of panes; only a short window scrolls the whole console. */
+@media (min-width: 900px) and (min-height: 600px) {
+  .console,
+  .area-paths {
+    overflow: hidden;
+  }
+}
+@media (min-width: 900px) {
+  .pane-head {
+    min-height: 2.375rem;
+    padding-block: 0.1875rem;
+  }
+}
+/* A bounded list with its header held in view. The table box must not scroll too. */
+.scroll-y {
+  overflow: auto;
+}
+.scroll-y > .table-box {
+  overflow: visible;
+}
+.scroll-y thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-surface);
+}
+@media (min-width: 1280px) {
+  .console {
+    grid-template-columns: 16.5rem minmax(0, 1fr) 19.5rem;
+  }
+}

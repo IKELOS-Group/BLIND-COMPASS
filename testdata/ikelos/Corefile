@@ -1,0 +1,31 @@
+# Synthetic fixture modelled from the blind-compass architecture spec.
+int.example.test:53 .:53 {
+    bind 10.110.20.10
+    view lan {
+        expr incidr(client_ip(), '10.110.20.0/24')
+    }
+    acl {
+        allow net 10.110.20.0/24
+        block
+    }
+    file /etc/coredns/db.int.lan int.example.test
+    auto lan.example.test {
+        directory /etc/coredns/zones "db\.(lan\.example\.test)" {1}
+    }
+    hosts {
+        10.110.20.11 router.lan.example.test
+        ttl 90
+        no_reverse
+        fallthrough
+    }
+}
+int.example.test:53 .:53 {
+    bind 100.92.168.97
+    view tailnet {
+        expr incidr(client_ip(), '100.64.0.0/10')
+    }
+    file /etc/coredns/db.int.tailnet int.example.test
+    template IN ANY lan.example.test home.sample.test {
+        rcode NXDOMAIN
+    }
+}

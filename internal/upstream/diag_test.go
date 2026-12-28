@@ -1,0 +1,195 @@
+package upstream
+
+import (
+	"errors"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+
+	"blind-compass/internal/model"
+	"blind-compass/internal/upstream/upstreamtest"
+)
+
+func TestRouteReport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		faults  upstreamtest.Faults
+		exclude []string
+		want    model.RouteReport
+	}{
+		{"slow", upstreamtest.Faults{Delay: 120 * time.Millisecond}, nil, model.RouteReport{Eligible: 1, Tested: 1, TooSlow: 1}},
+		{"lossy", upstreamtest.Faults{DropEvery: 4}, nil, model.RouteReport{Eligible: 1, Tested: 1, Lossy: 1}},
+		{"none eligible", upstreamtest.Faults{}, []string{"beta"}, model.RouteReport{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
+			res.SetFaults(tc.faults)
+			c := config([]mockRelay{relay}, []mockResolver{res})
+			c.MaxRTTMillis, c.RetryAfter, c.ExcludeOperators = 80, model.Duration(350*time.Millisecond), tc.exclude
+			d := newDialer("t1", "mullvad")
+			e := newEngine(t, d, Options{}, c)
+			if _, ok := e.RouteReport("t1"); ok {
+				t.Fatal("reported on an unseen tunnel")
+			}
+			if err := e.VerifyTunnel(t.Context(), d); !errors.Is(err, model.ErrNoRoute) {
+				t.Fatalf("verification error = %v", err)
+			}
+			got, ok := e.RouteReport("t1")
+			if (tc.want.TooSlow > 0) != (got.BestMillis > 0) || got.TooSlow != 0 && got.BestMillis <= got.LimitMillis {
+				t.Fatalf("unexpected measured median: %+v", got)
+			}
+			got.BestMillis, tc.want.LimitMillis = 0, 80
+			if !ok || got != tc.want {
+				t.Fatalf("report = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRouteHistorySurvivesQuarantineAndReprobe(t *testing.T) {
+	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
+	d := newDialer("t1", "mullvad")
+	c := config([]mockRelay{relay}, []mockResolver{res})
+	c.PoolSize = 1
+	e := newEngine(t, d, Options{}, c)
+	verify(t, e, d)
+
+	q := query("history.example", dns.TypeA)
+	resolve(t, e, q)
+	e.mu.Lock()
+	tun, old := e.tunnels["t1"], e.tunnels["t1"].routes[0]
+	e.mu.Unlock()
+	for range maxConsecutiveFailures {
+		e.record(tun, old, 0, errors.New("failed lookup"))
+	}
+	if got := routesIn(e, routeQuarantined); len(got) != 1 {
+		t.Fatalf("quarantined routes = %+v", got)
+	}
+	if err := e.Rebenchmark(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := liveRoutes(e, "t1"); len(got) != 1 || got[0] == old {
+		t.Fatal("route was not re-admitted with a new instance")
+	}
+	if err := e.Rebenchmark(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resolve(t, e, q)
+	got := e.RouteHistory()
+	if len(got) != 1 {
+		t.Fatalf("history = %+v", got)
+	}
+	var queries, failures int
+	for _, p := range got[0].Points {
+		queries, failures = queries+p.Queries, failures+p.Failures
+	}
+	if queries != 5 || failures != 3 {
+		t.Fatalf("history did not survive: %+v", got)
+	}
+	e.mu.Lock()
+	for _, h := range tun.history {
+		if p := h.points(time.Now().Add(model.RouteHistoryWindow)); len(p) != 0 {
+			t.Errorf("expired points = %+v", p)
+		}
+	}
+	e.mu.Unlock()
+	e.ForgetTunnel("t1")
+	if len(e.RouteHistory()) != 0 {
+		t.Fatal("forgotten tunnel retained its history")
+	}
+}
+
+func TestTraceReportsBothHedgedAttempts(t *testing.T) {
+	relayA, relayB := startRelay(t, "alpha"), startRelay(t, "gamma")
+	resA, resB := startResolver(t, "beta", 2, nil), startResolver(t, "delta", 2, nil)
+	d := newDialer("t1", "mullvad")
+	c := config([]mockRelay{relayA, relayB}, []mockResolver{resA, resB})
+	c.PoolSize, c.RetryAfter = 2, model.Duration(100*time.Millisecond)
+	// Only two disjoint pairs are allowed.
+	c.Relays[0].Operator, c.Resolvers[1].Operator = "alpha", "alpha"
+	c.Relays[1].Operator, c.Resolvers[0].Operator = "gamma", "gamma"
+	e := newEngine(t, d, Options{}, c)
+	verify(t, e, d)
+	resA.SetFaults(upstreamtest.Faults{DropEvery: 1})
+	e.mu.Lock()
+	for _, r := range e.tunnels["t1"].routes {
+		if r.resolver.name == resA.hop.Name {
+			r.ewma = 0
+		} else {
+			r.ewma = time.Hour
+		}
+	}
+	e.mu.Unlock()
+
+	// The balancer occasionally explores the fast route first.
+	for range 16 {
+		got, err := e.Trace(t.Context(), query("trace.example", dns.TypeA))
+		if err != nil || got.Error != "" || len(got.Attempts) == 0 || len(got.Answer) != 1 {
+			t.Fatalf("trace = %+v, %v", got, err)
+		}
+		if len(got.Attempts) == 1 {
+			continue
+		}
+		first, second := got.Attempts[0], got.Attempts[1]
+		if first.Route.Resolver != resA.hop.Name || first.Millis <= 0 || first.Error == "" || first.Won ||
+			second.Route.Resolver != resB.hop.Name || second.Error != "" || !second.Won || got.TotalMillis < second.Millis+100 {
+			t.Fatalf("attempts = %+v", got.Attempts)
+		}
+		if len(got.Hops) != 2 || got.Hops[0].Kind != "relay" || got.Hops[1].Kind != "resolver" ||
+			!got.Hops[0].Estimated || !got.Hops[1].Estimated ||
+			math.Abs(got.Hops[0].Millis+got.Hops[1].Millis-second.Millis) > 1e-9 {
+			t.Fatalf("winning hops = %+v, total = %f", got.Hops, got.TotalMillis)
+		}
+		return
+	}
+	t.Fatal("no trace exercised the slow first route")
+}
+
+func TestTraceUnavailableEgressIsAResult(t *testing.T) {
+	e := newEngine(t, nil, Options{}, model.UpstreamConfig{})
+	got, err := e.Trace(t.Context(), query("trace.example", dns.TypeA))
+	if err != nil || got.Error != model.ErrNoEgress.Error() || len(got.Attempts) != 0 || len(got.Hops) != 0 {
+		t.Fatalf("failed trace = %+v, %v", got, err)
+	}
+}
+
+func TestStatusExplainsTunnelWithoutRoutes(t *testing.T) {
+	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
+	c := config([]mockRelay{relay}, []mockResolver{res})
+	d := newDialer("t1", "mullvad")
+	e := newEngine(t, d, Options{}, c)
+	if err := e.VerifyTunnel(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.Status().Stranded; len(s) != 0 {
+		t.Fatalf("usable tunnel reported as stranded: %+v", s)
+	}
+	c.ExcludeOperators = []string{"beta"}
+	if err := e.Configure(c); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := e.Status().Stranded["t1"]; !ok || r.Eligible != 0 || r.Admitted != 0 {
+		t.Fatalf("stranded report = %+v, %v", r, ok)
+	}
+}
+
+func TestFastestPairIgnoresWhatAHigherLimitWouldNotAdmit(t *testing.T) {
+	unsigned := func(n string, q *dns.Msg) *dns.Msg {
+		r := upstreamtest.StaticHandler(n, q)
+		r.AuthenticatedData = false
+		return r
+	}
+	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, unsigned)
+	c := config([]mockRelay{relay}, []mockResolver{res})
+	c.RequireDNSSEC = true
+	d := newDialer("t1", "mullvad")
+	e := newEngine(t, d, Options{}, c)
+	if err := e.VerifyTunnel(t.Context(), d); !errors.Is(err, model.ErrNoRoute) {
+		t.Fatalf("verification error = %v", err)
+	}
+	if r, _ := e.RouteReport("t1"); r.NoDNSSEC != 1 || r.BestMillis != 0 {
+		t.Fatalf("report = %+v", r)
+	}
+}

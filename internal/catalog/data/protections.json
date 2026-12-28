@@ -1,0 +1,97 @@
+{
+  "protections": [
+    {
+      "id": "threat-intel",
+      "name": "Threat Intelligence Feeds",
+      "description": "Blocks names known to distribute malware, run phishing pages or host command-and-control servers, using published threat feeds that are refreshed on the list schedule.",
+      "recommended": true,
+      "kind": "lists",
+      "sources": [
+        { "name": "HaGeZi Threat Intelligence Feeds (medium)", "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.medium.txt", "format": "adblock" },
+        { "name": "URLhaus malicious URL blocklist", "url": "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh.txt", "format": "adblock" },
+        { "name": "Phishing URL blocklist", "url": "https://malware-filter.gitlab.io/malware-filter/phishing-filter-agh.txt", "format": "adblock" }
+      ]
+    },
+    {
+      "id": "local-addresses",
+      "name": "Local Network Addresses",
+      "description": "Blocks answers from outside that point at private, loopback or link-local addresses, which protects devices from DNS rebinding attacks. Names in your own local zones are not affected. The 100.64.0.0/10 range used by overlay networks such as Tailscale is left alone.",
+      "recommended": true,
+      "kind": "check",
+      "check": "local-addresses"
+    },
+    {
+      "id": "crypto-mining",
+      "name": "Cryptocurrency Mining",
+      "description": "Blocks names used by in-browser and in-app cryptocurrency miners, which use a device to mine without its owner agreeing to it.",
+      "recommended": true,
+      "kind": "lists",
+      "sources": [
+        { "name": "NoCoin filter list", "url": "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/hosts.txt", "format": "hosts" }
+      ]
+    },
+    {
+      "id": "idn-homographs",
+      "name": "IDN Homographs",
+      "description": "Blocks internationalised names in which one label mixes alphabets that do not normally combine, such as Latin with Cyrillic or Greek, a trick used to imitate a well-known name. It does not catch a label written entirely in one look-alike alphabet.",
+      "kind": "check",
+      "check": "idn-homographs"
+    },
+    {
+      "id": "generated-domains",
+      "name": "Algorithmically Generated Domains",
+      "description": "Blocks random-looking names registered in the last 14 days. Attackers use such names to move their servers quickly. Older generated names are not covered.",
+      "kind": "lists",
+      "sources": [
+        { "name": "HaGeZi newly registered generated domains (14 days)", "url": "https://raw.githubusercontent.com/hagezi/nrd/main/adblock/dga14.txt", "format": "adblock" }
+      ]
+    },
+    {
+      "id": "high-risk-tlds",
+      "name": "High-Risk TLDs",
+      "description": "Blocks top-level domains such as .icu and .cfd, where an unusually large share of names is used for phishing or other abuse. Well-known legitimate sites under them are excepted by the list.",
+      "kind": "lists",
+      "sources": [
+        { "name": "HaGeZi most abused TLDs", "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/spam-tlds.txt", "format": "adblock" }
+      ]
+    },
+    {
+      "id": "dynamic-dns",
+      "name": "Dynamic DNS Hostnames",
+      "description": "Blocks hostnames under dynamic DNS services, which anyone can create for free without identity checks and which are common in phishing. If you use such a service yourself, allow your own hostname with a custom rule.",
+      "kind": "lists",
+      "sources": [
+        { "name": "HaGeZi DynDNS blocklist", "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/dyndns.txt", "format": "adblock" }
+      ]
+    },
+    {
+      "id": "free-hosting",
+      "name": "Free Hosting Domains",
+      "description": "Blocks the default subdomains that free web hosting services hand out, which are heavily used for phishing pages. Sites using these services behind their own domain name are not affected.",
+      "warning": "This blocks real sites too: many documentation and project pages live on suffixes such as github.io, pages.dev, vercel.app and netlify.app.",
+      "kind": "embedded",
+      "embedded": "free-hosting.txt"
+    },
+    {
+      "id": "tunneling",
+      "name": "Tunneling Endpoints",
+      "description": "Blocks services that expose a computer behind a firewall to the public internet, such as ngrok and Cloudflare quick tunnels. Attackers use them to host phishing pages on throwaway subdomains.",
+      "kind": "embedded",
+      "embedded": "tunneling.txt"
+    },
+    {
+      "id": "data-drop",
+      "name": "Data Drop Services",
+      "description": "Blocks services made for sharing pasted text and files or for collecting incoming requests, which malware uses to fetch instructions and send data out. This includes legitimate use of these services.",
+      "kind": "embedded",
+      "embedded": "data-drop.txt"
+    },
+    {
+      "id": "web3-gateways",
+      "name": "Decentralized Web Gateways",
+      "description": "Blocks public gateways that serve content from the decentralized web, such as IPFS, to ordinary browsers. Phishing pages hosted this way are hard to take down.",
+      "kind": "embedded",
+      "embedded": "web3-gateways.txt"
+    }
+  ]
+}

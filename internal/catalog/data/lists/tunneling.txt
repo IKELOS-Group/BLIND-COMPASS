@@ -1,0 +1,58 @@
+! Tunneling service endpoints that expose local machines to the public internet.
+! Maintained in this repository (blind-compass).
+! Format: Adblock rules (||suffix^) matching the suffix and its subdomains.
+
+! ngrok (tenant suffixes only; excludes ngrok.com)
+||ngrok-free.app^
+||ngrok-free.dev^
+||ngrok.app^
+||ngrok.dev^
+||ngrok.io^
+
+! Cloudflare Quick Tunnels
+||trycloudflare.com^
+
+! Localtunnel
+||loca.lt^
+
+! Serveo
+||serveousercontent.com^
+||serveo.net^
+
+! localhost.run
+||lhr.life^
+||lhr.rocks^
+||localhost.run^
+
+! Microsoft Dev Tunnels
+||devtunnels.ms^
+
+! Pinggy (tenant suffixes only; excludes pinggy.io)
+||pinggy.link^
+||pinggy-free.link^
+
+! Tunnelmole (excludes tunnelmole.com)
+||tunnelmole.net^
+
+! playit.gg (tenant suffixes only; excludes playit.gg)
+||ply.gg^
+||joinmc.link^
+||playit.plus^
+
+! LocalXpose
+||loclx.io^
+
+! zrok (tenant suffix only; excludes zrok.io)
+||share.zrok.io^
+
+! Bore public relay
+||bore.pub^
+
+! Loophole (tenant suffix only; excludes loophole.cloud)
+||loophole.site^
+
+! Localtonet (tenant suffix only; excludes localtonet.com)
+||localto.net^
+
+! Expose (tenant suffix only; excludes expose.dev)
+||sharedwithexpose.com^

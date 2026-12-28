@@ -1,0 +1,20 @@
+services:
+  blind-compass:
+    image: ${BLIND_COMPASS_IMAGE:-ghcr.io/ikelos-group/blind-compass:0.1.0-alpha.1}
+    build:
+      context: .
+      args:
+        VERSION: ${BLIND_COMPASS_BUILD_VERSION:-dev}
+    network_mode: host
+    user: "65532:65532"
+    command: ["--home-lan=${BLIND_COMPASS_LAN_IP:-auto}"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - data:/var/lib/blind-compass
+
+volumes:
+  data:

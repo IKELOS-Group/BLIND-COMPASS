@@ -1,0 +1,81 @@
+site_name: IKELOS Blind Compass
+site_description: Private DNS for your home network
+site_url: https://ikelos-group.github.io/BLIND-COMPASS/
+repo_url: https://github.com/IKELOS-Group/BLIND-COMPASS
+docs_dir: content
+copyright: IKELOS Group · Personal use
+theme:
+  name: material
+  font: false
+  logo: assets/branding/compass.svg
+  favicon: assets/branding/compass.svg
+  palette:
+    - scheme: slate
+      primary: black
+      accent: cyan
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: black
+      accent: cyan
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+plugins:
+  - search
+extra_css:
+  - assets/docs.css
+markdown_extensions:
+  - pymdownx.superfences
+  - tables
+  - toc:
+      permalink: true
+  - attr_list
+nav:
+  - Home: index.md
+  - Start here:
+    - Quickstart: docs/guides/getting-started/quickstart.md
+    - Requirements: docs/guides/getting-started/requirements.md
+    - Verify the console: docs/guides/getting-started/first-run-and-trust.md
+    - Privacy explained: docs/guides/getting-started/how-it-works.md
+    - All guides: docs/guides/index.md
+  - Install:
+    - Docker Compose: docs/guides/install/docker-compose.md
+    - Raspberry Pi: docs/guides/install/raspberry-pi.md
+    - Native Linux: docs/guides/install/native-linux.md
+    - Advanced networking: docs/guides/install/advanced-networking.md
+    - Migrate existing DNS: docs/guides/operations/migration.md
+  - Connect:
+    - Mullvad: docs/guides/vpn/mullvad.md
+    - WireGuard: docs/guides/vpn/wireguard.md
+    - Check connectivity: docs/guides/vpn/diagnostics.md
+    - Choose a device: docs/guides/devices/index.md
+    - Windows: docs/guides/devices/windows.md
+    - macOS: docs/guides/devices/macos.md
+    - Linux: docs/guides/devices/linux.md
+    - Android: docs/guides/devices/android.md
+    - iPhone and iPad: docs/guides/devices/ios.md
+    - Routers: docs/guides/devices/routers.md
+  - Manage:
+    - Filtering: docs/guides/dns/filtering.md
+    - Local DNS: docs/guides/dns/local-dns.md
+    - Administration: docs/guides/operations/administration.md
+    - Backups: docs/guides/operations/backups-and-recovery.md
+    - Upgrades: docs/guides/operations/upgrades-and-rollback.md
+    - Pairing: docs/guides/advanced/pairing.md
+    - Archive and assistant: docs/guides/advanced/archive-and-assistant.md
+    - Identity: docs/guides/advanced/identity.md
+    - API and automation: docs/guides/advanced/api-and-automation.md
+  - Help:
+    - Troubleshooting: docs/guides/help/troubleshooting.md
+    - Support reports: docs/guides/help/support-reports.md
+    - FAQ: docs/guides/help/faq.md
+    - Reference: docs/guides/help/reference.md
+    - Glossary: GLOSSARY.md
+    - License: docs/guides/legal/licensing.md

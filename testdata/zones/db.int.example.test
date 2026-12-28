@@ -1,0 +1,17 @@
+$ORIGIN int.example.test.
+$TTL 3600
+; Internal service records
+@ IN SOA dns01.lan.example.test. hostmaster.example.test. (
+    2026122701 ; serial
+    3600       ; refresh
+    900        ; retry
+    1209600    ; expire
+    300        ; minimum
+)
+  IN NS dns01.lan.example.test.
+id IN A 10.110.20.20
+portal IN CNAME id
+status IN TXT "Internal identity and access service"
+_ldap._tcp IN SRV 10 20 389 id
+@ IN MX 10 mail.lan.example.test.
+app IN HTTPS 1 . alpn="h2,h3" port=443

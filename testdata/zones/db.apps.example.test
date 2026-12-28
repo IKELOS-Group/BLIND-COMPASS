@@ -1,0 +1,15 @@
+$ORIGIN apps.example.test.
+$TTL 1800
+; APPS service zone
+@ IN SOA dns01.lan.example.test. hostmaster.example.test. (
+    2026122701 ; serial
+    3600
+    900
+    1209600
+    300
+)
+  IN NS dns01.lan.example.test.
+* IN A 10.110.20.30
+@ IN TXT "Wildcard-backed APPS environment"
+_console._https IN SRV 0 0 443 gateway
+portal IN HTTPS 1 gateway alpn="h2" port=443

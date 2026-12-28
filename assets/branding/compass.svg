@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">Blind Compass</title>
+  <desc id="desc">A cyan compass needle and cardinal marks on a dark charcoal square.</desc>
+  <rect width="256" height="256" rx="48" fill="#070b0f"/>
+  <circle cx="128" cy="128" r="91" fill="none" stroke="#43c6d9" stroke-opacity=".2" stroke-width="2"/>
+  <circle cx="128" cy="128" r="72" fill="none" stroke="#43c6d9" stroke-opacity=".55" stroke-width="2"/>
+  <path d="M128 30v13M128 213v13M30 128h13M213 128h13" stroke="#43c6d9" stroke-width="4" stroke-linecap="round"/>
+  <path d="M59 59l9 9m120 120 9 9M197 59l-9 9M68 188l-9 9" stroke="#43c6d9" stroke-opacity=".45" stroke-width="2" stroke-linecap="round"/>
+  <path d="M166 90l-24 52-52 24 24-52z" fill="#43c6d9"/>
+  <path d="M166 90l-52 24 14 14z" fill="#a0edf3"/>
+  <path d="M90 166l52-24-14-14z" fill="#167b8a"/>
+  <circle cx="128" cy="128" r="8" fill="#070b0f" stroke="#b5f3f7" stroke-width="2"/>
+</svg>

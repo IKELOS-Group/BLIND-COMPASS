@@ -1,0 +1,16 @@
+$ORIGIN 20.110.10.in-addr.arpa.
+$TTL 3600
+; Reverse mapping for 10.110.20.0/24
+@ IN SOA dns01.lan.example.test. hostmaster.example.test. (
+    2026122701
+    3600
+    900
+    1209600
+    300
+)
+  IN NS dns01.lan.example.test.
+10 IN PTR dns01.lan.example.test.
+11 IN PTR dns02.lan.example.test.
+20 IN PTR id.int.example.test.
+25 IN PTR mail.lan.example.test.
+30 IN PTR apps.example.test.

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Test and regenerate the embedded UI
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Check generated UI
+        run: |
+          git diff --exit-code -- internal/server/dist
+          untracked=$(git ls-files --others -- internal/server/dist)
+          if [[ -n "$untracked" ]]; then
+            printf 'Untracked generated UI files:\n%s\n' "$untracked"
+            exit 1
+          fi
+      - name: Test and build Go binaries
+        run: |
+          CGO_ENABLED=0 go test ./...
+          CGO_ENABLED=0 go build ./cmd/blind-compassd ./cmd/blind-compassctl
+      - name: Test packaging
+        run: ./scripts/test-packaging.sh
+      - name: Build and verify the local image
+        env:
+          BLIND_COMPASS_IMAGE: blind-compass:ci
+          BLIND_COMPASS_BUILD_VERSION: ci
+        run: |
+          docker compose build
+          test "$(docker run --rm --network none blind-compass:ci --version)" = 'blind-compassd ci (IKELOS Blind Compass)'
+          docker run --rm --network none blind-compass:ci --help 2>&1 | grep -E -- '^[[:space:]]+-home-lan([[:space:]]|$)'
+          ./scripts/test-home-console.sh blind-compass:ci
+          test "$(docker run --rm --network none --entrypoint /usr/local/bin/blind-compassctl blind-compass:ci version)" = 'blind-compassctl ci'
+      - name: Verify low-port bind and writable data as the runtime user
+        run: |
+          container=$(docker run -d --rm --network none --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
+            --read-only --user 65532:65532 --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt no-new-privileges:true blind-compass:ci --control-addr=127.0.0.1:53)
+          trap 'docker stop "$container" >/dev/null 2>&1 || true' EXIT
+          for ((attempt = 0; attempt < 20; attempt++)); do
+            if docker exec "$container" blind-compassctl setup-token >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'The unprivileged daemon did not bind TCP 53 and initialize its setup token.' >&2
+          exit 1

@@ -1,0 +1,33 @@
+! Public gateways that serve decentralized web content to ordinary browsers.
+! Maintained in this repository (blind-compass).
+! Format: Adblock rules (||suffix^) matching the gateway domain and its subdomains.
+
+! IPFS Foundation and public checker gateways
+||ipfs.io^
+||dweb.link^
+||ipfs.filebase.io^
+||ipfs.orbitor.dev^
+||latam.orbitor.dev^
+||apac.orbitor.dev^
+||eu.orbitor.dev^
+||dget.top^
+||ipfs.storry.tv^
+||ipfs.cyou^
+||gateway.pinata.cloud^
+||4everland.io^
+||trustless-gateway.link^
+
+! Storacha (successor to web3.storage) and legacy Protocol Labs gateways
+||storacha.link^
+||w3s.link^
+||nftstorage.link^
+
+! Cloudflare legacy IPFS gateway (deprecated August 2024)
+||cloudflare-ipfs.com^
+
+! ENS public gateways
+||eth.limo^
+||eth.link^
+
+! Arweave public gateway
+||arweave.net^

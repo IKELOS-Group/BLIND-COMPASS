@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v-prefixed semantic version tag on the selected default-branch commit'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blind-compass-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'ikelos-group/BLIND-COMPASS' && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Validate tagged source
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(./scripts/release-version.sh "$TAG")
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [validate, ci]
+    runs-on: ubuntu-24.04
+    # Configure required maintainer reviewers and disable self-review and admin
+    # bypass on this environment before enabling the workflow in the repository.
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/ikelos-group/blind-compass
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the approved release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            printf 'A GitHub Release already exists for %s.\n' "$TAG" >&2
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+      - uses: anchore/sbom-action/download-syft@v0
+      - name: Build and push the Linux index by digest
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: mode=max
+          sbom: true
+      - name: Sign and verify the image index
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign verify \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$IMAGE@$DIGEST"
+      - name: Generate release artifacts
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir release
+          printf '%s@%s\n' "$IMAGE" "$DIGEST" > release/image-digest.txt
+          for arch in amd64 arm64; do
+            syft scan "registry:$IMAGE@$DIGEST" --platform "linux/$arch" \
+              -o "spdx-json=release/blind-compass-$VERSION-linux-$arch.spdx.json"
+          done
+          cd release
+          sha256sum image-digest.txt ./*.spdx.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish version tag and GitHub Release
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if existing=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}' 2>&1); then
+            if [[ "$existing" != "$DIGEST" ]]; then
+              printf 'Version %s already points to %s.\n' "$VERSION" "$existing" >&2
+              exit 1
+            fi
+          elif [[ "$existing" == *'not found'* || "$existing" == *'manifest unknown'* ]]; then
+            docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          else
+            printf 'Could not check the version tag: %s\n' "$existing" >&2
+            exit 1
+          fi
+          test "$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" = "$DIGEST"
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" release/* --verify-tag --title "IKELOS Blind Compass $VERSION" \
+            --notes "Signed Linux AMD64 and ARM64 image: \`$IMAGE@$DIGEST\`." --generate-notes "${flags[@]}"
+          if [[ "$VERSION" != *-* ]]; then
+            major=${VERSION%%.*}
+            minor=${VERSION%.*}
+            docker buildx imagetools create --tag "$IMAGE:$major" --tag "$IMAGE:$minor" \
+              --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          fi
+      - name: Record verification and rollback
+        if: always()
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          {
+            echo "## IKELOS Blind Compass $VERSION"
+            printf '\nRelease job status: %s\n' "${{ job.status }}"
+            if [[ -n "$DIGEST" ]]; then
+              printf '\nImage index: `%s@%s`\n' "$IMAGE" "$DIGEST"
+              printf '\n```sh\ncosign verify --certificate-identity %s --certificate-oidc-issuer https://token.actions.githubusercontent.com %s@%s\n```\n' \
+                "https://github.com/$GITHUB_WORKFLOW_REF" "$IMAGE" "$DIGEST"
+            fi
+            cat <<'SUMMARY'
+
+          Install or upgrade with the exact version tag or digest in `BLIND_COMPASS_IMAGE`.
+          Save a verified application backup and record the previous image reference before
+          upgrading. Check the image signature against this repository's release workflow
+          identity and run `sha256sum -c SHA256SUMS` on the downloaded release assets.
+
+          To roll back, put the previous pinned image reference back in `.env` and run:
+
+          ```sh
+          docker compose pull blind-compass
+          docker compose up -d --no-build blind-compass
+          ```
+
+          Keep the Compose project and named volume. If the new version migrated the data
+          incompatibly, recover the pre-upgrade backup with the matching old version.
+          Verify console access and a DNS lookup from the test device before resuming use.
+          SUMMARY
+          } >> "$GITHUB_STEP_SUMMARY"

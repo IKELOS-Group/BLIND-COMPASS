@@ -1,0 +1,26 @@
+# Synthetic fixture modelled from the blind-compass architecture spec.
+users:
+  - name: synthetic-admin
+    password: '$2b$04$abcdefghijklmnopqrstuuK1hrGuk0tstbWrcbsN40dtPMqkbTB66'
+filters:
+  - name: Example filtering
+    enabled: true
+    url: https://filters.example.org/filter.txt
+  - name: Disabled filtering
+    enabled: false
+    url: https://filters.example.org/disabled.txt
+user_rules:
+  - '||ads.example.org^'
+  - '@@||safe.example.org^'
+dns:
+  blocking_mode: nxdomain
+  blocked_response_ttl: 30
+  cache_size: 65536
+  cache_ttl_min: 30
+  cache_ttl_max: 600
+  cache_optimistic: false
+  rewrites:
+    - domain: rewrite.example.org
+      answer: 10.110.20.40
+    - domain: '*.rewrite.example.org'
+      answer: example.org

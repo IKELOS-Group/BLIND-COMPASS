@@ -1,0 +1,40 @@
+# Synthetic fixture modelled from the blind-compass architecture spec.
+site:
+  name: home-dns-01
+  base_domain: example.test
+inventory:
+  dns:
+    network:
+      lan:
+        ip: 10.110.20.10
+        cidrs: [10.110.20.0/24]
+      tailnet:
+        ip: 100.92.168.97
+        cidrs: [100.64.0.0/10]
+    views:
+      lan:
+        action: allow
+      tailnet:
+        action: allow
+        blocked_zones: ["*.lan.example.test", home.sample.test]
+    zones:
+      dev.example.test:
+        policy: fallthrough
+        records:
+          gateway:
+            A: [10.110.20.21, 10.110.20.22]
+          text:
+            type: TXT
+            value: '"synthetic text"'
+          mail: 10.110.20.23
+    unpublished_setting: ignored
+  custom:
+    cluster_token: never-copy-this-value-to-warnings
+  address_from_ansible: {{ templated_ip }}
+vpn:
+  mode: rotate
+  min_interval: 15m
+  max_interval: 45m
+  mullvad:
+    enabled: false
+    countries: [us]

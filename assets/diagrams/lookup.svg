@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 945" role="img" aria-labelledby="title desc">
+  <title id="title">How a DNS lookup travels through Blind Compass</title>
+  <desc id="desc">A device sends a lookup to Blind Compass. Local zones, filtering, and cache can answer locally. A fresh external lookup travels through a VPN exit, an encrypted relay, and a resolver run by separate operators. Each sees different information.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l10 5-10 5z" fill="#43c6d9"/></marker>
+    <style>
+      text{font-family:Inter,Arial,sans-serif;fill:#eef6f7} .muted{fill:#b5cbd0} .cyan{fill:#68d8e6} .heading{font-size:32px;font-weight:700} .sub{font-size:20px} .label{font-size:23px;font-weight:700} .body{font-size:19px} .small{font-size:18px} .chip{font-size:17px;font-weight:700;letter-spacing:1.1px} .box{fill:#101b22;stroke:#31505a;stroke-width:2} .flow{fill:none;stroke:#43c6d9;stroke-width:3;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1000" height="945" rx="24" fill="#070b0f"/>
+  <text x="48" y="63" class="heading">A lookup, from home to answer</text>
+  <text x="48" y="98" class="sub muted">The default three-hop route for a fresh outside name</text>
+
+  <rect x="48" y="128" width="904" height="76" rx="14" class="box"/>
+  <circle cx="88" cy="166" r="20" fill="#19343c" stroke="#43c6d9" stroke-width="2"/>
+  <path d="M79 161h18v13H79z M85 178h6" fill="none" stroke="#8fe7ef" stroke-width="2" stroke-linecap="round"/>
+  <text x="125" y="161" class="label">Your device</text>
+  <text x="125" y="187" class="body muted">Asks Blind Compass for a name on your network.</text>
+  <path d="M500 204v27" class="flow"/>
+
+  <rect x="48" y="240" width="904" height="202" rx="16" fill="#0e2027" stroke="#43c6d9" stroke-opacity=".6" stroke-width="2"/>
+  <text x="72" y="277" class="chip cyan">ON YOUR BLIND COMPASS NODE</text>
+  <text x="72" y="307" class="body muted">A client view applies your network rules first.</text>
+  <rect x="72" y="327" width="264" height="88" rx="10" fill="#142e36"/>
+  <rect x="368" y="327" width="264" height="88" rx="10" fill="#142e36"/>
+  <rect x="664" y="327" width="264" height="88" rx="10" fill="#142e36"/>
+  <text x="90" y="356" class="label">Local zones</text><text x="90" y="385" class="small muted">Answer home names</text>
+  <text x="386" y="356" class="label">Filter</text><text x="386" y="385" class="small muted">Block unwanted names</text>
+  <text x="682" y="356" class="label">Cache</text><text x="682" y="385" class="small muted">Reuse saved answers</text>
+  <path d="M338 371h24M634 371h24" class="flow"/>
+  <path d="M500 442v32" class="flow"/>
+  <text x="525" y="465" class="small cyan">Fresh outside lookup</text>
+
+  <rect x="48" y="484" width="904" height="112" rx="14" class="box"/>
+  <circle cx="87" cy="519" r="17" fill="#43c6d9"/><text x="87" y="525" text-anchor="middle" fill="#070b0f" font-size="17" font-family="Arial,sans-serif" font-weight="700">1</text>
+  <text x="120" y="526" class="label">VPN Exit</text><text x="120" y="553" class="body muted">Carries the encrypted request out of your network.</text>
+  <text x="120" y="579" class="small"><tspan class="cyan">Can see:</tspan><tspan class="muted"> your home IP and the relay address, not the requested name.</tspan></text>
+  <path d="M500 596v25" class="flow"/>
+  <rect x="48" y="630" width="904" height="112" rx="14" class="box"/>
+  <circle cx="87" cy="665" r="17" fill="#43c6d9"/><text x="87" y="671" text-anchor="middle" fill="#070b0f" font-size="17" font-family="Arial,sans-serif" font-weight="700">2</text>
+  <text x="120" y="672" class="label">Relay</text><text x="120" y="699" class="body muted">Forwards the encrypted DNS request to the resolver.</text>
+  <text x="120" y="725" class="small"><tspan class="cyan">Can see:</tspan><tspan class="muted"> the VPN exit IP, not your home IP or the requested name.</tspan></text>
+  <path d="M500 742v25" class="flow"/>
+  <rect x="48" y="776" width="904" height="112" rx="14" class="box"/>
+  <circle cx="87" cy="811" r="17" fill="#43c6d9"/><text x="87" y="817" text-anchor="middle" fill="#070b0f" font-size="17" font-family="Arial,sans-serif" font-weight="700">3</text>
+  <text x="120" y="818" class="label">Resolver</text><text x="120" y="845" class="body muted">Looks up the name and returns an answer.</text>
+  <text x="120" y="871" class="small"><tspan class="cyan">Can see:</tspan><tspan class="muted"> the requested name and relay IP, not your home IP.</tspan></text>
+  <text x="48" y="924" class="small muted">The VPN exit, relay and resolver use three different operators.</text>
+</svg>

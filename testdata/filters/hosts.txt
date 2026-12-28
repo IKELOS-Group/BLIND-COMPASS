@@ -1,0 +1,30 @@
+# Hosts format sample
+! Local entries for test fixtures
+0.0.0.0 ads.local.test tracker.local.test
+127.0.0.1 telemetry.local.test
+0.0.0.0 banner.local.test
+127.0.0.1 metrics.local.test analytics.local.test
+0.0.0.0 doubleclick.net
+127.0.0.1 click.local.test
+0.0.0.0 pixel.local.test
+127.0.0.1 sponsor.local.test
+0.0.0.0 adserver.local.test
+127.0.0.1 beacon.local.test stats.local.test
+0.0.0.0 promo.local.test
+127.0.0.1 redirect.local.test
+0.0.0.0 popup.local.test popunder.local.test
+127.0.0.1 collect.local.test
+0.0.0.0 tracking.local.test
+127.0.0.1 affiliate.local.test
+0.0.0.0 ads2.local.test
+127.0.0.1 offers.local.test
+0.0.0.0 video-ads.local.test
+127.0.0.1 counter.local.test
+0.0.0.0 push.local.test
+127.0.0.1 retarget.local.test
+0.0.0.0 adnetwork.local.test
+127.0.0.1 sponsored.local.test
+0.0.0.0 fingerprint.local.test
+127.0.0.1 measurement.local.test
+0.0.0.0 log.local.test
+127.0.0.1 ads3.local.test

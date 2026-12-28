@@ -1,0 +1,21 @@
+# Plain domain list
+! One domain per line
+doubleclick.net
+ads.example.org
+tracker.example.net
+metrics.example.com
+telemetry.example.net
+promo.example.org
+adserver.example.net
+pixel.example.org
+analytics.example.com
+beacon.example.net
+affiliate.example.org
+tracking.example.com
+redirect.example.net
+popunder.example.org
+sponsor.example.com
+collect.example.net
+retarget.example.org
+adnetwork.example.com
+measurement.example.net

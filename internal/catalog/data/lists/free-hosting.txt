@@ -1,0 +1,87 @@
+! Free hosting default tenant subdomains.
+! Maintained in this repository (blind-compass).
+! Format: Adblock rules (||suffix^) matching the suffix and its subdomains.
+
+! Cloudflare Pages, Workers, and R2 public development buckets
+||pages.dev^
+||workers.dev^
+||r2.dev^
+
+! Vercel
+||vercel.app^
+
+! Netlify
+||netlify.app^
+
+! GitHub Pages
+||github.io^
+
+! GitLab Pages
+||gitlab.io^
+
+! Bitbucket Cloud Pages
+||bitbucket.io^
+
+! Codeberg Pages
+||codeberg.page^
+
+! SourceHut Pages
+||srht.site^
+
+! Firebase Hosting and Google Cloud
+||web.app^
+||firebaseapp.com^
+
+! Microsoft Azure Static Web Apps
+||azurestaticapps.net^
+
+! Heroku
+||herokuapp.com^
+
+! Render
+||onrender.com^
+
+! Fly.io
+||fly.dev^
+
+! Railway
+||up.railway.app^
+
+! Koyeb
+||koyeb.app^
+
+! Deno Deploy
+||deno.dev^
+
+! Replit
+||replit.app^
+||repl.co^
+
+! Glitch
+||glitch.me^
+
+! Hugging Face Spaces
+||hf.space^
+
+! Surge
+||surge.sh^
+
+! Neocities
+||neocities.org^
+
+! Site builders and blogging platforms
+||weebly.com^
+||wixsite.com^
+||blogspot.com^
+||webflow.io^
+||framer.website^
+||carrd.co^
+||notion.site^
+||canva.site^
+||tiiny.site^
+
+! InfinityFree
+||infinityfreeapp.com^
+||rf.gd^
+||free.nf^
+||epizy.com^

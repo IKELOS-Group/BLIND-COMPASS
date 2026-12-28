@@ -1,0 +1,12 @@
+@font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"JetBrains Mono";src:url(jetbrains-mono.woff2) format("woff2");font-weight:100 800;font-display:swap}
+:root{--md-text-font:Inter;--md-code-font:"JetBrains Mono"}
+[data-md-color-scheme=slate]{--md-default-bg-color:#070b0f;--md-default-fg-color:#d8e3e9;--md-default-fg-color--light:#c7d9e2;--md-primary-fg-color:#0c1217;--md-typeset-a-color:#57d7ea;--md-code-bg-color:#121a21}
+[data-md-color-scheme=default]{--md-typeset-a-color:#006479}
+.md-header{background:#0c1217;color:#d8e3e9;border-bottom:1px solid #253440}
+.md-typeset h1{font-weight:670;letter-spacing:-.035em}
+.md-typeset h2{font-weight:600;letter-spacing:-.018em}
+.md-typeset img{border-radius:8px}
+.md-typeset .md-button{border-radius:5px;margin:.25rem .25rem .25rem 0}
+.md-typeset .md-button--primary{background:#43c6d9;color:#04181c;border-color:#43c6d9}
+.md-typeset .md-button:not(.md-button--primary){color:var(--md-typeset-a-color)}

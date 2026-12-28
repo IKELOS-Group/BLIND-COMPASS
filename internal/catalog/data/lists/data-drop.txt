@@ -1,0 +1,45 @@
+! Paste sites, anonymous file drops, and webhook or request collectors.
+! Maintained in this repository (blind-compass).
+! Format: Adblock rules (||suffix^) matching the domain and its subdomains.
+! These rules intentionally block each whole service.
+
+! Paste sites
+||pastebin.com^
+||paste.ee^
+||dpaste.org^
+||dpaste.com^
+||rentry.co^
+||rentry.org^
+||justpaste.it^
+||termbin.com^
+
+! Anonymous and temporary file drops
+||transfer.sh^
+||tmpfiles.org^
+||filebin.net^
+||gofile.io^
+||catbox.moe^
+||file.io^
+||0x0.st^
+||uguu.se^
+||pixeldrain.com^
+||temp.sh^
+||bashupload.com^
+
+! Webhook and request collectors
+||webhook.site^
+||pipedream.net^
+||requestbin.net^
+||beeceptor.com^
+||requestcatcher.com^
+
+! Out-of-band interaction testing domains
+||oastify.com^
+||burpcollaborator.net^
+||oast.pro^
+||oast.live^
+||oast.site^
+||oast.online^
+||oast.fun^
+||oast.me^
+||interact.sh^

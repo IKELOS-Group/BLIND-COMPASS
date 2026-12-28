@@ -1,0 +1,31 @@
+! mixed formats
+[Adblock Plus 2.0]
+0.0.0.0 hosts.example alternate.example localhost localhost.localdomain
+192.0.2.5 local-rewrite.example
+plain.example
+||example.com^
+@@||allow.example.com^
+||force.example.com^$important
+@@||force-allow.example.com^$important
+||cancel.example^$dnstype=A,important
+||cancel.example^$important,dnstype=A,badfilter
+||bad.example^$client=192.0.2.0/24|~192.0.2.1|2001:db8::1
+||name-client.example^$client=laptop
+||types.example^$dnstype=A|AAAA|~AAAA
+||deny.example^$denyallow=inside.deny.example
+||notypes.example^$dnstype=~HTTPS
+|anchored.example^
+*.stars.example
+||ad*s.glob.example^
+/^track[0-9]+\.example$/
+example.com##.advert
+#@#.also-cosmetic
+example.com#?#div:-abp-has(a)
+||path.example/banner.gif
+||browser.example^$script
+||^
+*
+ad*
+*.*.*
+/.*/
+||double.example..^

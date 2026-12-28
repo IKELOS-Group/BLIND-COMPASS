@@ -1,0 +1,20 @@
+$ORIGIN lan.example.test.
+$TTL 3600
+; LAN infrastructure
+@ IN SOA dns01.lan.example.test. hostmaster.example.test. (
+    2026122701
+    3600
+    900
+    1209600
+    300
+)
+  IN NS dns01
+  IN NS dns02
+dns01 IN A 10.110.20.10
+dns01 IN AAAA 2001:db8:110:20::10
+dns02 IN A 10.110.20.11
+mail IN A 10.110.20.25
+mail IN MX 10 mail
+wiki IN CNAME id.int.example.test.
+@ IN TXT "Private lab network"
+_submission._tcp IN SRV 0 5 587 mail
