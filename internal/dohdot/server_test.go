@@ -183,6 +183,49 @@ func TestDoTReuseAndConcurrentReplies(t *testing.T) {
 	}
 }
 
+type observedWriteConn struct {
+	net.Conn
+	beforeWrite func()
+}
+
+func (c observedWriteConn) Write(p []byte) (int, error) {
+	c.beforeWrite()
+	return c.Conn.Write(p)
+}
+
+func TestDoTReleasesSlotBeforeReply(t *testing.T) {
+	m, clientTLS := newTLS(t)
+	s := New(Options{TLS: m, MaxInFlight: 1, Handler: handlerFunc(func(_ context.Context, q model.QueryRequest) (*dns.Msg, model.QueryEvent) {
+		return answer(q.Msg), model.QueryEvent{}
+	})})
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	defer func() {
+		_ = client.Close()
+		await(t, done, "DoT shutdown")
+	}()
+	// A client can send its next query as soon as it sees the reply, even
+	// before Write returns. Observe the slot at that boundary without sleeps.
+	observed := observedWriteConn{server, func() {
+		if len(s.queries) != 0 {
+			t.Error("DoT reply started with the only query slot still occupied")
+		}
+	}}
+	go func() {
+		defer close(done)
+		s.handleDoT(t.Context(), "dot", tls.Server(observed, m.TLSConfig("dot")))
+	}()
+	clientTLS.ServerName = "127.0.0.1"
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	conn := &dns.Conn{Conn: tls.Client(client, clientTLS)}
+	if err := conn.WriteMsg(question("first.example.", false)); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := conn.ReadMsg(); err != nil || reply.Rcode != dns.RcodeSuccess {
+		t.Fatalf("expected a successful reply: %v, %v", reply, err)
+	}
+}
+
 func TestDoTLimitsAndClose(t *testing.T) {
 	m, clientTLS := newTLS(t)
 	started := make(chan string, 4)

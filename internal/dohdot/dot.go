@@ -44,7 +44,7 @@ func (s *Server) handleDoT(parent context.Context, name string, conn *tls.Conn) 
 
 	client := clientIP(conn.RemoteAddr().String())
 	var writes sync.Mutex
-	writeReply := func(reply *dns.Msg, pad paddingRequest) error {
+	writeReplyLocked := func(reply *dns.Msg, pad paddingRequest) error {
 		b, err := packResponse(reply, pad)
 		if err != nil {
 			return err
@@ -52,8 +52,6 @@ func (s *Server) handleDoT(parent context.Context, name string, conn *tls.Conn) 
 		wire := make([]byte, 2, len(b)+2)
 		binary.BigEndian.PutUint16(wire, uint16(len(b)))
 		wire = append(wire, b...)
-		writes.Lock()
-		defer writes.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(s.opts.QueryTimeout))
 		_, err = conn.Write(wire)
 		return err
@@ -75,20 +73,27 @@ func (s *Server) handleDoT(parent context.Context, name string, conn *tls.Conn) 
 		select {
 		case s.queries <- struct{}{}:
 		default:
-			if err := writeReply(new(dns.Msg).SetRcode(msg, dns.RcodeServerFailure), responsePadding(msg)); err != nil {
+			writes.Lock()
+			err := writeReplyLocked(new(dns.Msg).SetRcode(msg, dns.RcodeServerFailure), responsePadding(msg))
+			writes.Unlock()
+			if err != nil {
 				return
 			}
 			continue
 		}
 		requests.Go(func() {
-			defer func() { <-s.queries }()
 			pad := responsePadding(msg)
 			queryCtx, cancelQuery := context.WithTimeout(ctx, s.opts.QueryTimeout)
 			reply, _ := s.opts.Handler.Handle(queryCtx, model.QueryRequest{
 				Msg: msg, Listener: name, Client: client, Transport: string(model.ProtoDoT),
 			})
 			cancelQuery()
-			if reply == nil || writeReply(reply, pad) != nil {
+			// Keep waiting writers bounded, but free the query slot before
+			// the client can see this reply and immediately send another query.
+			writes.Lock()
+			defer writes.Unlock()
+			<-s.queries
+			if reply == nil || writeReplyLocked(reply, pad) != nil {
 				cancel()
 				_ = conn.NetConn().Close()
 			}
