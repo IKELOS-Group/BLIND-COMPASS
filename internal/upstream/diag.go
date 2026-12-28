@@ -3,6 +3,7 @@ package upstream
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -38,6 +39,11 @@ func rejectionOf(err error) rejection {
 	return rejectedFailed
 }
 
+// Round up so a median just over the limit never looks equal to it.
+func (r *route) medianMillisCeil() int64 {
+	return (r.rtt + time.Millisecond - 1).Milliseconds()
+}
+
 func (e *Engine) routeEvent(t *tunnel, r *route, code rejection) {
 	if e.opts.Event == nil || e.tunnels[t.info.ID] != t {
 		return
@@ -48,7 +54,7 @@ func (e *Engine) routeEvent(t *tunnel, r *route, code rejection) {
 	case admitted:
 		level, message = model.EventInfo, "passed its tests and is ready for lookups."
 	case rejectedSlow:
-		message = "is over the latency limit."
+		message = fmt.Sprintf("took %d ms (median), over the %d ms limit.", r.medianMillisCeil(), e.set.maxRTT.Milliseconds())
 	case rejectedLossy:
 		message = "lost one or more test lookups."
 	case rejectedDNSSEC:

@@ -12,6 +12,36 @@ import (
 	"blind-compass/internal/upstream/upstreamtest"
 )
 
+func TestRouteLatencyBudget(t *testing.T) {
+	for _, tc := range []struct{ config, want int }{{0, 90}, {75, 75}, {120, 120}} {
+		set, err := parseSettings(model.UpstreamConfig{MaxRTTMillis: tc.config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit := time.Duration(tc.want) * time.Millisecond
+		if set.maxRTT != limit || !set.qualifies(&route{rtt: limit}) || set.qualifies(&route{rtt: limit + time.Microsecond}) {
+			t.Errorf("configured %d ms, got %s, want inclusive limit %s", tc.config, set.maxRTT, limit)
+		}
+	}
+}
+
+func TestSlowRouteEvent(t *testing.T) {
+	var event model.Event
+	tun := &tunnel{info: model.TunnelInfo{ID: "test"}, bad: map[string]quarantine{}, relayRTT: map[string]time.Duration{}}
+	e := &Engine{opts: Options{Event: func(v model.Event) { event = v }}, tunnels: map[string]*tunnel{"test": tun}}
+	e.set.maxRTT = 90 * time.Millisecond
+	r := &route{relay: &server{name: "relay"}, resolver: &server{name: "resolver"}, rtt: 152*time.Millisecond + 500*time.Microsecond}
+	e.verdictLocked(tun, r, nil, true)
+	if event.Code != "slow" || event.Subject != "relay → resolver" || event.Message != "relay → resolver took 153 ms (median), over the 90 ms limit." {
+		t.Fatalf("missing measured route latency: %+v", event)
+	}
+	e.set.requireDNSSEC = true
+	e.verdictLocked(tun, r, nil, true)
+	if report := e.reportRoutesLocked(tun); report.BestMillis != 0 || report.NoDNSSEC != 1 || report.TooSlow != 0 {
+		t.Fatalf("a higher latency limit would not fix a DNSSEC failure: %+v", report)
+	}
+}
+
 func TestRouteReport(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

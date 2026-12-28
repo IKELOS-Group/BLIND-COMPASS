@@ -257,11 +257,14 @@ const (
 	TwoHop   HopMode = "2-hop" // explicit opt-in: VPN -> resolver
 )
 
+// DefaultMaxRTTMillis bounds the median round trip through the entire DNS route.
+const DefaultMaxRTTMillis = 90
+
 type UpstreamConfig struct {
 	Hops                         HopMode    `yaml:"hops,omitempty" json:"hops"`
 	Protocols                    []string   `yaml:"protocols,omitempty" json:"protocols"`     // "dnscrypt", "odoh"; 2-hop also "doh"
 	PoolSize                     int        `yaml:"pool_size,omitempty" json:"pool_size"`     // default 6 routes per tunnel
-	MaxRTTMillis                 int        `yaml:"max_rtt_ms,omitempty" json:"max_rtt_ms"`   // default 90
+	MaxRTTMillis                 int        `yaml:"max_rtt_ms,omitempty" json:"max_rtt_ms"`   // default 90 ms
 	RetryAfter                   Duration   `yaml:"retry_after,omitempty" json:"retry_after"` // default 1200ms
 	RequireDNSSEC                bool       `yaml:"require_dnssec,omitempty" json:"require_dnssec"`
 	RequireDistinctJurisdictions bool       `yaml:"require_distinct_jurisdictions,omitempty" json:"require_distinct_jurisdictions"`

@@ -225,6 +225,9 @@ function Vpn({ status, put, advance, busy }: StepProps) {
             ))}
           </ul>
         )}
+        {egress.data?.tunnels.some((t) => t.fault?.code === 'slow_routes') && !egress.data.healthy && (
+          <p class="mb-2">Choose a closer VPN location or check <a href={hrefFor('routes')}>VPN &amp; Routes</a> → Settings → Latency limit. Save your changes and wait for an active tunnel before testing again.</p>
+        )}
         {recent.length > 0 && (
           <ul class="text-muted mb-2 text-xs" aria-label="Recent events">
             {recent.map((e) => <li key={e.id} class={e.level === 'error' ? 'text-bad' : e.level === 'warn' ? 'text-warn' : ''}>{eventTime(e.last)} · {e.message}</li>)}

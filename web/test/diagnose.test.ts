@@ -103,6 +103,11 @@ test('slow routes raise the limit to just above the fastest', () => {
   assert.deepEqual(fixes(i), ['Raise the limit to 120 ms'])
 })
 
+test('latency advice distinguishes slow routes from lost probes', () => {
+  const i = failed({ code: 'slow_routes', routes: { eligible: 9, tested: 6, admitted: 0, too_slow: 4, lossy: 2, no_dnssec: 0, failed: 0, best_ms: 90.4, limit_ms: 90 } })
+  assert.match(diagnose(i).problem!.sentence, /4 routes exceeded the 90 ms limit. The fastest of those took 91 ms/)
+})
+
 test('changes are listed in words', () => {
   const a = settings()
   const b = settings()

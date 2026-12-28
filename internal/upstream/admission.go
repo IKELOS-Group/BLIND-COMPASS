@@ -345,13 +345,16 @@ func (e *Engine) verdictLocked(t *tunnel, r *route, err error, room bool) {
 			t.relayRTT[r.relay.name] = d
 		}
 	}
+	if err == nil {
+		err = e.set.admissionError(r)
+	}
 	if err != nil {
 		e.quarantineLocked(t, r, rejectionOf(err), err.Error())
 		return
 	}
 	// The configuration may have changed while the probe ran.
 	listed := func(set []*server, s *server) bool { return s == nil || slices.Contains(set, s) }
-	if room && e.set.qualifies(r) && listed(e.relays, r.relay) && listed(e.resolvers, r.resolver) &&
+	if room && listed(e.relays, r.relay) && listed(e.resolvers, r.resolver) &&
 		e.set.policy.allows(t.info, r.relay, r.resolver) && e.keyedLocked(t.info.ID, r) {
 		delete(t.bad, r.key())
 		t.routes = append(t.routes, r)
@@ -490,8 +493,8 @@ func (e *Engine) lookup(ctx context.Context, t *tunnel, d model.TunnelDialer, ho
 	return netip.Addr{}, err
 }
 
-// probe runs the admission burst: no loss, a low enough median and valid
-// answers, or the route is rejected.
+// probe measures a burst of valid replies. The caller applies the current
+// admission limits under the engine lock, since they can change during a probe.
 func (e *Engine) probe(ctx context.Context, t *tunnel, set settings, d model.TunnelDialer, r *route) error {
 	c, cancel := context.WithTimeout(ctx, 2*set.probeTimeout())
 	err := e.prepareRoute(c, t, d, r)
@@ -563,11 +566,16 @@ func (e *Engine) probe(ctx context.Context, t *tunnel, set settings, d model.Tun
 	}
 	r.ewma = r.rtt
 	r.dnssec = samples[0].signed
-	if r.rtt > set.maxRTT {
-		return probeRejection{rejectedSlow, fmt.Errorf("rtt: median %d ms over the %d ms limit", r.rtt.Milliseconds(), set.maxRTT.Milliseconds())}
-	}
+	return nil
+}
+
+func (set settings) admissionError(r *route) error {
+	// Only recommend a higher limit for routes that pass all other checks.
 	if set.requireDNSSEC && !r.dnssec {
 		return probeRejection{rejectedDNSSEC, errors.New("dnssec: signed name was not validated")}
+	}
+	if r.rtt > set.maxRTT {
+		return probeRejection{rejectedSlow, fmt.Errorf("rtt: median %d ms over the %d ms limit", r.medianMillisCeil(), set.maxRTT.Milliseconds())}
 	}
 	return nil
 }
@@ -634,13 +642,8 @@ func (e *Engine) reprobe(ctx context.Context, t *tunnel) {
 			if i < 0 {
 				return
 			}
-			// The limits may have tightened while the probe ran.
-			if err == nil && !e.set.qualifies(fresh) {
-				reason := rejectedDNSSEC
-				if fresh.rtt > e.set.maxRTT {
-					reason = rejectedSlow
-				}
-				err = probeRejection{reason, errors.New("limits: no longer met")}
+			if err == nil {
+				err = e.set.admissionError(fresh)
 			}
 			if err != nil {
 				t.routes = slices.Delete(t.routes, i, i+1)

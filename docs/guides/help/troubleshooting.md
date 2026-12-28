@@ -51,7 +51,7 @@ This is the **fail-closed kill switch** working as designed when no verified VPN
 1. Open **VPN & Routes** (or run `blind-compassctl status`).
 2. Check for fault codes in [Connection diagnostics](../vpn/diagnostics.md):
    - `no_reply` -> check peer public key, IP:port endpoint, private key, and outbound UDP firewall rules.
-   - `slow_routes` -> all routes exceeded `upstream.max_rtt_ms` (default **`90 ms`**). Pick a closer VPN server or raise `max_rtt_ms`.
+   - `slow_routes` -> Check [the fastest route and your latency limit](../vpn/diagnostics.md#tune-the-latency-limit). Compare the measured median in **Events** with your configured limit.
    - `few_operators` -> hop policy (`exclude_operators` or `require_distinct_jurisdictions`) left no valid `VPN -> Relay -> Resolver` triple.
 
 ## Cannot pull `ghcr.io/ikelos-group/blind-compass`

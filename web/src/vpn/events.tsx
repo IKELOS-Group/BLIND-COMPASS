@@ -1,6 +1,6 @@
 import { useState } from 'preact/hooks'
 
-export interface Event { id: number; first: string; last: string; count: number; level: 'info' | 'warn' | 'error'; message: string }
+export interface Event { kind?: string; code?: string; subject?: string; id: number; first: string; last: string; count: number; level: 'info' | 'warn' | 'error'; message: string }
 
 export const eventTime = (t: string, seconds = true) =>
   new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined, hourCycle: 'h23' })

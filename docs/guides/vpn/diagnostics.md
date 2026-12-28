@@ -32,11 +32,22 @@ Blind Compass classifies tunnel and route problems with specific fault codes:
 | `key` | Private key cannot be decoded or is malformed | Re-enter your WireGuard private key |
 | `config` | Profile settings were rejected | Confirm `endpoint` is `ip:port`, `addresses` is valid CIDR, and `operator` is set |
 | `no_reply` | No WireGuard handshake reply (WireGuard does not reveal whether it was wrong key, wrong IP/port, or blocked UDP) | Double-check peer `public_key`, `endpoint`, your key pair, and outbound UDP firewall rules |
-| `slow_routes` | Most tested **Routes** exceeded `upstream.max_rtt_ms` (default **`90 ms`**) | Choose a closer VPN city/country, or raise `upstream.max_rtt_ms` |
+| `slow_routes` | At least half of the rejected routes exceeded the latency limit | [Check the fastest measured route](#tune-the-latency-limit) |
 | `few_operators` | Your hop rules leave no valid `VPN -> Relay -> Resolver` triple | Check `exclude_operators`, custom stamps, or `require_distinct_jurisdictions` |
 | `no_routes` | Eligible routes were tested but failed (loss, timeout, DNSSEC) | Run `bench` / inspect Events; try another VPN server |
 | `stalled` | Tunnel connected earlier but stopped passing traffic | Rotate to another server (`rotate` / **Rotate Exit Now**) |
 | `routes_lost` | Routes worked earlier, then all failed | Check network uplink and VPN provider status |
+
+### Tune the latency limit
+
+The limit applies to the median round trip of eight test lookups through the full route, including the VPN, relay and resolver in three-hop mode. A warning describes one rejected pair. Other pairs may still work. Check whether **VPN & Routes** shows an active tunnel with usable routes before changing anything.
+
+1. Open **VPN & Routes → Settings → Latency limit**. Write down the current value. The default is **90 ms**. Upgrades keep your saved limit.
+2. If no routes work, select a nearby VPN city if your provider allows it. Check the measured times in **Events**. For example, “109 ms (median), over the 90 ms limit” means the route responded but exceeded the limit by about 19 ms. If the console offers **Raise the limit to 120 ms**, selecting it only prepares the change. You can keep 90 ms and try another VPN exit instead.
+3. Choose **Save**. Allow time for the next tunnel attempt and route tests. Once a tunnel is active, return to setup and choose **Verify fresh lookup through VPN**. You can also use **Trace** on the VPN page.
+4. If lookups work but feel slow, lower the limit in small steps and retest. To undo a change, restore the previous value and save.
+
+A higher limit allows slower routes. It cannot fix a failed handshake, dropped probes, missing DNSSEC validation when required or a conflict between operators. Keep the three-hop policy and VPN requirement enabled.
 
 ## 3. Verifying fail-closed (kill-switch) behavior
 
@@ -54,7 +65,7 @@ Never assume the kill switch works just because normal browsing works. Test it s
 
 ## 4. Known behavior to keep in mind
 
-- **Latency limit (`90 ms`):** `upstream.max_rtt_ms` defaults to `90`. A distant exit can cause every route to be quarantined until you pick a closer server or raise the limit.
+- **Latency limit** — `upstream.max_rtt_ms` controls route eligibility. The retry timer for individual live queries is a separate setting.
 - **Large relayed answers:** Relayed answers larger than about **4 KB** can fail in the current implementation.
 - **DNSSEC validation:** `upstream.require_dnssec` selects resolvers that advertise validation; Blind Compass does not perform independent local DNSSEC validation.
 - **Rotation test:** To test make-before-break rotation manually (`blind-compassctl rotate` or **Rotate Exit Now**), make sure you have at least two available VPN endpoints.

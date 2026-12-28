@@ -164,7 +164,7 @@ func DefaultConfig() *model.Config {
 		},
 		Upstream: model.UpstreamConfig{
 			Hops: model.ThreeHop, Protocols: []string{"dnscrypt"},
-			PoolSize: 6, MaxRTTMillis: 90, RetryAfter: model.Duration(1200 * time.Millisecond),
+			PoolSize: 6, MaxRTTMillis: model.DefaultMaxRTTMillis, RetryAfter: model.Duration(1200 * time.Millisecond),
 		},
 		Cache:     model.CacheConfig{MaxEntries: 100000, StaleMaxAge: model.Duration(24 * time.Hour), StaleTTL: 30, MaxTTL: 86400},
 		Telemetry: model.TelemetryConfig{RingSize: 2000},

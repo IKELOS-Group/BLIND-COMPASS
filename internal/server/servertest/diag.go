@@ -71,6 +71,7 @@ func (f *Fake) SetScenario(name string) {
 		old(40*time.Second, model.EventError, "server", "no_reply", "us-dal-wg-001", "us-dal-wg-001 did not answer the handshake in 5 s", 4)
 	case "slow":
 		old(50*time.Second, model.EventInfo, "tunnel", "verifying", "us-dal-wg-001", "Tunnel up: us-dal-wg-001, handshake 14 ms", 2)
+		old(21*time.Second, model.EventWarn, "route", "slow", "anon-kama → libredns", "anon-kama → libredns took 109 ms (median), over the 90 ms limit.", 1)
 		old(20*time.Second, model.EventError, "tunnel", "slow_routes", "us-dal-wg-001", "Every route through us-dal-wg-001 is over the 90 ms limit", 3)
 	case "fewoperators":
 		old(20*time.Second, model.EventError, "tunnel", "few_operators", "us-dal-wg-001", "The hop rules leave no relay and resolver pair to test", 5)

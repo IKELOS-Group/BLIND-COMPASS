@@ -38,6 +38,18 @@ test('counts distinct route subjects and keeps a single route message verbatim',
   assert.equal(digest([newest, repeat, relayed]).rows[0].count, 2)
 })
 
+test('different latency measurements for one route still count as one route', () => {
+  const fields = { kind: 'route', code: 'slow', subject: 'relay → resolver' }
+  const newest = event(3, 'relay → resolver took 153 ms (median), over the 90 ms limit.', fields)
+  const repeat = event(2, 'relay → resolver took 160 ms (median), over the 90 ms limit.', fields)
+  const other = event(1, 'relay → other took 180 ms (median), over the 90 ms limit.', { ...fields, subject: 'relay → other' })
+  assert.equal(digest([newest, repeat]).rows[0].message, newest.message)
+  const { rows, needsAttention } = digest([newest, repeat, other])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].message, '2 routes are over the latency limit.')
+  assert.equal(needsAttention, false)
+})
+
 test('quietly groups the other benchmark rejection verdicts', () => {
   for (const [suffix, plural] of [
     ['lost one or more test lookups.', 'lost one or more test lookups.'],

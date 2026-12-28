@@ -227,11 +227,13 @@ function routesProblem(i: Input, fault: Fault, server: string): Problem {
     const best = fault.routes?.best_ms ?? 0
     const limit = fault.routes?.limit_ms || u.max_rtt_ms
     const change: Fix = { label: 'Change the limit', kind: 'goto', field: 'max_rtt' }
-    if (!best) return bad(`Every route is slower than your ${limit} ms limit.`, [change])
+    const slow = fault.routes?.too_slow
+    const summary = `No usable route. ${slow ? plural(slow, 'route') : 'Tested routes'} exceeded the ${limit} ms limit.`
+    if (!best) return bad(summary, [change])
     const next = limitAbove(best)
     // The report may predate a limit that has since been raised past it.
     const raise: Fix = next > Math.max(limit, u.max_rtt_ms) ? { label: `Raise the limit to ${next} ms`, kind: 'draft', apply: set({ max_rtt_ms: next }) } : change
-    return bad(`Every route is slower than your ${limit} ms limit. The fastest took ${Math.round(best)} ms.`, [raise])
+    return bad(`${summary} The fastest of those took ${Math.ceil(best)} ms.`, [raise])
   }
   if (fault.code === 'few_operators') {
     const fixes: Fix[] = []

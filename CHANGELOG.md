@@ -6,6 +6,7 @@ First personal-use source snapshot of IKELOS Blind Compass. Includes a local DNS
 
 - Start the non-root Compose service with the installer and open the console directly on the LAN over HTTPS.
 - Resume the five-step setup wizard, verify VPN routing and test a single device before switching the router.
+- Slow-route warnings show the measured median and the configured limit. The default remains 90 ms.
 - Choose a protection profile and query history policy. Preview a local support report before sharing.
 - Download a portable encrypted backup or restore it during first run.
 

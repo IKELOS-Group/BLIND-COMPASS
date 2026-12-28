@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -462,7 +463,11 @@ func (a *App) VerifyOnboardingVPN(ctx context.Context, callerIP, queryName strin
 			case model.FaultKey, model.FaultConfig:
 				faultHints = appendUnique(faultHints, fmt.Sprintf("Server %s rejected the WireGuard key or profile settings.", t.Name))
 			case model.FaultSlowRoutes:
-				faultHints = appendUnique(faultHints, fmt.Sprintf("Routes on %s exceeded the latency limit (max_rtt_ms). Pick a closer VPN location or raise max_rtt_ms under VPN & Routes.", t.Name))
+				hint := fmt.Sprintf("Routes on %s exceeded the latency limit.", t.Name)
+				if r := t.Fault.Routes; r != nil && r.BestMillis > r.LimitMillis && r.LimitMillis > 0 {
+					hint = fmt.Sprintf("The fastest route rejected for latency on %s took %.0f ms (median) against a %.0f ms limit.", t.Name, math.Ceil(r.BestMillis), r.LimitMillis)
+				}
+				faultHints = appendUnique(faultHints, hint+" Choose a closer VPN location or adjust Latency limit in VPN & Routes → Settings.")
 			case model.FaultFewOperators:
 				faultHints = appendUnique(faultHints, "No Relay/Resolver pair had distinct operators from your VPN provider. Check your VPN operator name.")
 			default:

@@ -29,7 +29,7 @@ const (
 	routeQuarantined = "quarantined"
 
 	defaultPoolSize   = 6
-	defaultMaxRTT     = 90 * time.Millisecond
+	defaultMaxRTT     = model.DefaultMaxRTTMillis * time.Millisecond
 	defaultRetryAfter = 1200 * time.Millisecond
 
 	maxConsecutiveFailures = 3
@@ -106,7 +106,7 @@ type settings struct {
 
 // qualifies reports whether a probed route meets the admission limits.
 func (s settings) qualifies(r *route) bool {
-	return r.rtt <= s.maxRTT && (r.dnssec || !s.requireDNSSEC)
+	return s.admissionError(r) == nil
 }
 
 // probeTimeout bounds one exchange during admission.

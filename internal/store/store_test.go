@@ -34,6 +34,22 @@ func testStore(t *testing.T) (*Store, *vault.Vault, string) {
 	return s, v, path
 }
 
+func TestUpstreamLatencyDefaultAndSavedLimit(t *testing.T) {
+	s, _, _ := testStore(t)
+	cfg, _, err := s.Load(t.Context())
+	if err != nil || cfg.Upstream.MaxRTTMillis != 90 {
+		t.Fatalf("expected a 90 ms limit on a new node: %v", err)
+	}
+	cfg.Upstream.MaxRTTMillis = 120
+	if _, err := s.Apply(t.Context(), cfg, model.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	saved, _, err := s.Load(t.Context())
+	if err != nil || saved.Upstream.MaxRTTMillis != 120 {
+		t.Fatalf("saved 120 ms limit was not preserved: %v", err)
+	}
+}
+
 func TestReverseResolversRoundTrip(t *testing.T) {
 	s, v, path := testStore(t)
 	ctx := t.Context()
