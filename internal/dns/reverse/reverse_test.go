@@ -23,11 +23,31 @@ var testClient = netip.MustParseAddr("10.20.30.40")
 
 func mockResolver(t *testing.T, handler dns.HandlerFunc, tcp bool) netip.AddrPort {
 	t.Helper()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	var (
+		pc   net.PacketConn
+		ln   net.Listener
+		addr netip.AddrPort
+		err  error
+	)
+	for range 32 {
+		pc, err = net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = netip.MustParseAddrPort(pc.LocalAddr().String())
+		if !tcp {
+			break
+		}
+		ln, err = net.Listen("tcp4", addr.String())
+		if err == nil {
+			break
+		}
+		_ = pc.Close()
+		pc = nil
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := netip.MustParseAddrPort(pc.LocalAddr().String())
 	start := func(s *dns.Server) {
 		ready := make(chan struct{})
 		s.Handler = handler
@@ -46,10 +66,6 @@ func mockResolver(t *testing.T, handler dns.HandlerFunc, tcp bool) netip.AddrPor
 	}
 	start(&dns.Server{PacketConn: pc})
 	if tcp {
-		ln, err := net.Listen("tcp4", addr.String())
-		if err != nil {
-			t.Fatal(err)
-		}
 		start(&dns.Server{Listener: ln})
 	}
 	return addr

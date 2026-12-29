@@ -1,5 +1,7 @@
 import { Fragment, type ComponentChildren } from 'preact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { DnssecVerdict } from '../dnssec'
+import { dnssecFlags, dnssecVerdicts, edeLabel, type DNSSECVerdict } from '../logic/dnssec'
 import { APIError, call, describe, type Config, type Protection, type Protections } from '../api'
 import {
   activeFilterChips,
@@ -17,6 +19,7 @@ import {
   knownSources,
   nameMatchOptions,
   newSincePresets,
+  parseEDE,
   parseSearchURL,
   rangePresets,
   resolveNewSince,
@@ -72,6 +75,7 @@ const searchTabs: [SearchTab, string][] = [
   ['top-domains', 'Top domains'],
   ['top-clients', 'Top clients'],
   ['top-blocked', 'Top blocked'],
+  ['top-bogus', 'Domains failing validation'],
   ['decided', 'What decided'],
   ['new', 'New'],
 ]
@@ -474,6 +478,7 @@ function DecidedSummary({
 
 function LookupsTable({
   rows,
+  dnssec,
   next,
   loadingMore,
   onLoadMore,
@@ -481,6 +486,7 @@ function LookupsTable({
   onClickFilter,
 }: {
   rows: ArchiveRow[]
+  dnssec: boolean
   next: ArchiveCursor | null
   loadingMore: boolean
   onLoadMore: () => void
@@ -512,6 +518,7 @@ function LookupsTable({
               <th scope="col">Name</th>
               <th scope="col">Type</th>
               <th scope="col">Result</th>
+              {dnssec && <th scope="col">DNSSEC verdict</th>}
               <th scope="col">Decided by</th>
               <th scope="col">Answers</th>
               <th scope="col">Route</th>
@@ -579,6 +586,12 @@ function LookupsTable({
                         </div>
                       )}
                     </td>
+                    {dnssec && (
+                      <td class="text-xs">
+                        <DnssecVerdict outcome={r} />
+                        <span class="text-muted block whitespace-nowrap">{dnssecFlags(r)}</span>
+                      </td>
+                    )}
                     <td class="max-w-44">
                       <DecidedSummary row={r} protections={protections} onClickFilter={onClickFilter} />
                     </td>
@@ -626,7 +639,7 @@ function LookupsTable({
                   </tr>
                   {open && (
                     <tr>
-                      <td colSpan={11} class="pt-0 pb-3">
+                      <td colSpan={dnssec ? 12 : 11} class="pt-0 pb-3">
                         <RowDetails row={r} protections={protections} onClickFilter={onClickFilter} />
                       </td>
                     </tr>
@@ -669,6 +682,12 @@ function LookupsTable({
                 )}
                 {(r.protection || r.list || r.rule) && <DecidedSummary row={r} protections={protections} onClickFilter={onClickFilter} />}
               </div>
+              {dnssec && (
+                <div class="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                  <DnssecVerdict outcome={r} />
+                  <span class="text-muted">{dnssecFlags(r)}</span>
+                </div>
+              )}
               <div class="text-muted mt-1 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
                   <span>{new Date(r.time).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
@@ -852,6 +871,8 @@ export function Search() {
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<RequestError>(null)
+  const [dnssec, setDNSSEC] = useState(false)
+  const capability = useRef<{ nonce: number; available: boolean }>()
   const [rows, setRows] = useState<ArchiveRow[]>([])
   const [nextCursor, setNextCursor] = useState<ArchiveCursor | null>(null)
   const [groups, setGroups] = useState<ArchiveGroup[]>([])
@@ -889,20 +910,17 @@ export function Search() {
       }
     }
 
-    const baseFilter = buildArchiveFilter(committed, nowMs)
-    const tabFilter = committed.tab === 'top-blocked' ? { ...baseFilter, sources: ['blocked'] } : baseFilter
-    activeFilterRef.current = tabFilter
-
     const maxSeriesKeys = committed.seriesBy === 'source' ? 8 : committed.seriesBy ? 12 : 1
     const stepSeconds = chooseStepSeconds(range.fromMs, range.toMs, 96, maxSeriesKeys)
     setWindowBounds({ fromMs: range.fromMs, toMs: range.toMs, stepSeconds })
 
     setLoading(true)
+    setLoadingMore(false)
     setError(null)
     setSeriesLoading(true)
     setSeriesError(null)
 
-    const runMain = async () => {
+    const runMain = async (tabFilter: ArchiveFilter) => {
       try {
         if (committed.tab === 'lookups') {
           const res = await call<SearchResult>('POST', '/archive/search', { body: { filter: tabFilter, limit: 200 } })
@@ -922,6 +940,7 @@ export function Search() {
             'top-domains': 'registered_domain',
             'top-clients': committed.clientsBy,
             'top-blocked': 'name',
+            'top-bogus': 'name',
           }
           const by: TopBy = committed.tab === 'decided' ? committed.decidedBy : byMap[committed.tab]
           const res = await call<GroupsResult>('POST', '/archive/top', {
@@ -938,7 +957,7 @@ export function Search() {
       }
     }
 
-    const runSeries = async () => {
+    const runSeries = async (tabFilter: ArchiveFilter) => {
       try {
         const res = await call<SeriesResult>('POST', '/archive/series', {
           body: { filter: tabFilter, step_seconds: stepSeconds, by: committed.seriesBy },
@@ -954,8 +973,30 @@ export function Search() {
       }
     }
 
-    void Promise.all([runMain(), runSeries()])
-  }, [committed, runNonce])
+    const run = async () => {
+      const baseFilter = buildArchiveFilter(committed, nowMs)
+      if (capability.current?.nonce !== runNonce) {
+        const probe = await call<SearchResult>('POST', '/archive/search', {
+          body: { filter: { from: range.fromISO, to: range.toISO }, limit: 1 },
+        }).catch(() => undefined)
+        if (seqRef.current !== seq) return
+        if (probe) capability.current = { nonce: runNonce, available: probe.dnssec_available === true }
+      }
+      const available = capability.current?.nonce === runNonce ? capability.current.available : undefined
+      setDNSSEC(available === true)
+      if (available === false && (committed.tab === 'top-bogus' || baseFilter.verdict || baseFilter.ede !== undefined)) {
+        commitState({ ...committed, verdict: undefined, ede: undefined, tab: committed.tab === 'top-bogus' ? 'lookups' : committed.tab })
+        return
+      }
+      const tabFilter = committed.tab === 'top-blocked' ? { ...baseFilter, sources: ['blocked'] }
+        : committed.tab === 'top-bogus' ? { ...baseFilter, verdict: 'bogus' as const }
+        : baseFilter
+      activeFilterRef.current = tabFilter
+      await Promise.all([runMain(tabFilter), runSeries(tabFilter)])
+    }
+    void run()
+    return () => { seqRef.current++ }
+  }, [committed, runNonce, commitState])
 
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return
@@ -990,7 +1031,9 @@ export function Search() {
     (draft.list.trim() ? 1 : 0) +
     (draft.protection.trim() ? 1 : 0) +
     (draft.answer.trim() ? 1 : 0) +
-    (draft.route.trim() ? 1 : 0)
+    (draft.route.trim() ? 1 : 0) +
+    (dnssec && draft.verdict ? 1 : 0) +
+    (dnssec && draft.ede !== undefined ? 1 : 0)
 
   const isDisabled = error?.kind === 'disabled' || seriesError?.kind === 'disabled'
   const isUnreachable = !isDisabled && (error?.kind === 'unreachable' || seriesError?.kind === 'unreachable')
@@ -1188,6 +1231,18 @@ export function Search() {
                 <Field label="Answer">
                   <Text value={draft.answer} onChange={(answer) => setDraft({ ...draft, answer })} placeholder="IP or record data" class="font-mono" />
                 </Field>
+                {dnssec && (
+                  <>
+                    <Field label="DNSSEC verdict">
+                      <Select value={draft.verdict ?? ''} options={[['', 'Any verdict'], ...dnssecVerdicts]}
+                        onChange={(verdict) => setDraft({ ...draft, verdict: (verdict || undefined) as DNSSECVerdict | undefined })} />
+                    </Field>
+                    <Field label="Extended DNS error" hint={draft.ede === undefined ? 'Enter an error code from 0 to 65535.' : edeLabel(draft.ede)}>
+                      <Text type="number" min={0} max={65535} value={draft.ede?.toString() ?? ''}
+                        onChange={(value) => setDraft({ ...draft, ede: parseEDE(value) })} />
+                    </Field>
+                  </>
+                )}
                 <Field label="Route">
                   <Text value={draft.route} onChange={(route) => setDraft({ ...draft, route })} placeholder="Resolver name" class="font-mono" />
                 </Field>
@@ -1259,10 +1314,14 @@ export function Search() {
           <Tabs
             label="Archive views"
             class="mb-3"
-            tabs={searchTabs}
+            tabs={dnssec ? searchTabs : searchTabs.filter(([id]) => id !== 'top-bogus')}
             current={committed.tab}
             onSelect={(tab) => commitState({ ...committed, tab })}
           />
+
+          {committed.tab === 'top-bogus' && (
+            <p class="text-muted mb-2 text-xs">Showing the most frequent names with a bogus DNSSEC verdict that match your other filters.</p>
+          )}
 
           {committed.tab === 'top-blocked' && (
             <p class="text-muted mb-2 text-xs">Showing the most frequent blocked names matching your other filters.</p>
@@ -1363,6 +1422,7 @@ export function Search() {
           ) : isUnreachable || invalidMessage ? null : committed.tab === 'lookups' ? (
             <LookupsTable
               rows={rows}
+              dnssec={dnssec}
               next={nextCursor}
               loadingMore={loadingMore}
               onLoadMore={() => void loadMore()}
@@ -1398,6 +1458,16 @@ export function Search() {
               protections={protections}
               onClickFilter={onClickFilter}
               emptyText="Nothing matched the current filters."
+            />
+          ) : committed.tab === 'top-bogus' ? (
+            <GroupedTable
+              rows={groups}
+              keyLabel="Domain"
+              clickField="name"
+              showLast
+              protections={protections}
+              onClickFilter={onClickFilter}
+              emptyText="No DNSSEC validation failures matched the current filters."
             />
           ) : committed.tab === 'top-blocked' ? (
             <GroupedTable

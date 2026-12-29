@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { routeKey, sortRoutes, type RouteFilter } from '../logic/routes'
+import { backupDisjointExits, backupOnlyExits, routeKey, routeState, sortRoutes, type RouteFilter } from '../logic/routes'
 import type { Route } from '../logic/types'
-import { State } from '../ui'
+import { State, Table, when } from '../ui'
 
 export interface History { tunnel_id: string; relay: string; resolver: string; points: { at: string; ms: number; queries: number; failures: number }[] }
 export { routeKey } from '../logic/routes'
@@ -127,7 +127,7 @@ export function Paths(p: { routes: Route[]; empty: string; selected: string; onS
           <span class="text-muted min-w-0 font-mono text-[13px]">
             {[r.tunnel_name, r.relay, r.resolver].filter(Boolean).join(' → ')}:{' '}
             <span class={r.state === 'active' ? '' : 'text-bad'}>
-              {r.state === 'active' ? `${Math.round(r.ewma_ms)} ms, ${+r.loss_percent.toFixed(1)}% loss` : `${r.state}${r.reason ? ', ' + r.reason : ''}`}
+              {r.state === 'active' ? `${r.backup ? 'Backup, ' : ''}${Math.round(r.ewma_ms)} ms, ${+r.loss_percent.toFixed(1)}% loss` : `${r.state}${r.reason ? ', ' + r.reason : ''}`}
             </span>
           </span>
         )}
@@ -174,10 +174,13 @@ function Spark({ h, bad }: { h?: History; bad: boolean }) {
 }
 
 export function Routes(p: {
-  routes: Route[]; visible: Route[]; activeCount: number; chosen: RouteFilter; effectiveFilter: RouteFilter; onFilter: (filter: RouteFilter) => void
+  routes: Route[]; keyStates: Route[]; visible: Route[]; activeCount: number; chosen: RouteFilter; effectiveFilter: RouteFilter; onFilter: (filter: RouteFilter) => void
   empty: string; history: History[]; selected: string; onSelect: (k: string) => void; tunnels: number; error: string
+  backupDisjoint?: Record<string, boolean>; stranded?: Record<string, { backup_only?: boolean }>
 }) {
   const { chosen, effectiveFilter, visible } = p
+  const disjointOnBackup = backupDisjointExits(p.routes, p.backupDisjoint)
+  const backupOnly = backupOnlyExits(p.routes, p.stranded)
   const filters: [RouteFilter, string, number][] = [
     ['active', 'Active', p.activeCount],
     ['quarantined', 'Quarantined', p.routes.length - p.activeCount],
@@ -212,6 +215,16 @@ export function Routes(p: {
         </div>
       </header>
       {p.error && <p class="text-bad p-3.5">{p.error}</p>}
+      {backupOnly.map((exit) => (
+        <p key={exit} class="text-warn px-3.5 py-1.5 text-[13px]">
+          {exit}: serving from backup route only.
+        </p>
+      ))}
+      {disjointOnBackup.map((exit) => (
+        <p key={exit} class="text-muted px-3.5 py-1.5 text-[13px]">
+          {exit}: the disjoint route is a backup, so a retry there is slower.
+        </p>
+      ))}
       {!visible.length ? (
         <p class="text-muted p-3.5">{p.routes.length && effectiveFilter === 'quarantined' ? 'No quarantined routes.' : p.empty}</p>
       ) : (
@@ -232,6 +245,7 @@ export function Routes(p: {
               {visible.map((r) => {
                 const k = routeKey(r)
                 const on = k === p.selected
+                const state = routeState(r)
                 const relay = r.relay || 'no relay'
                 const relayDetail = (r.relay_operator || '2-hop') + (p.tunnels > 1 ? ` · ${r.tunnel_name}` : '')
                 const ms = r.ewma_ms <= 0 ? '–' : Math.round(r.ewma_ms)
@@ -247,7 +261,9 @@ export function Routes(p: {
                     </td>
                     <td class={td}>
                       <span class={name} title={r.resolver}>{r.resolver}</span>
+                      {r.resolver && r.protocol === 'odoh' && <span class={two}>ODoH</span>}
                       <span class={two + ' ' + name} title={r.resolver_operator}>{r.resolver_operator}</span>
+                      {r.state === 'active' && !r.dnssec && <span class="text-warn block font-sans text-[12.5px] leading-tight">failed DNSSEC test</span>}
                     </td>
                     <td class={number} title={String(ms)}>{ms}</td>
                     <td class={number} title={loss}>{loss}</td>
@@ -257,8 +273,9 @@ export function Routes(p: {
                     </td>
                     <td class={td + ' font-sans'}>
                       <span title={r.reason}>
-                        <State tone={r.state === 'active' ? 'ok' : 'bad'}>{r.state}</State>
+                        <State tone={state.tone}>{state.label}</State>
                       </span>
+                      {r.backup && <span class={two} title="Over the latency limit: used to retry a failed lookup, or when every other route fails">Backup</span>}
                       {r.reason && <span class={two + ' max-w-56 whitespace-normal wrap-anywhere'}>{r.reason}</span>}
                     </td>
                   </tr>
@@ -267,6 +284,31 @@ export function Routes(p: {
             </tbody>
           </table>
         </div>
+      )}
+      {p.keyStates.length > 0 && (
+        <section aria-label="ODoH target keys">
+          <header class="pane-head"><h3>ODoH target keys</h3></header>
+          <div class="overflow-x-auto">
+            <Table head={['Target', 'VPN exit', 'Key state', 'Confirmed', 'Refresh due', 'Expires']}>
+              {p.keyStates.map((r) => {
+                const state = routeState(r)
+                return (
+                  <tr key={routeKey(r)}>
+                    <td>{r.resolver || 'All targets'}</td>
+                    <td>{r.tunnel_name}</td>
+                    <td>
+                      <State tone={state.tone}>{state.label}</State>
+                      {r.reason && <span class="text-muted block max-w-56 text-xs">{r.reason}</span>}
+                    </td>
+                    <td class="whitespace-nowrap">{when(r.key_confirmed_at ?? '')}</td>
+                    <td class="whitespace-nowrap">{when(r.key_refresh_at ?? '')}</td>
+                    <td class="whitespace-nowrap">{when(r.key_expires_at ?? '')}</td>
+                  </tr>
+                )
+              })}
+            </Table>
+          </div>
+        </section>
       )}
     </div>
   )

@@ -394,6 +394,10 @@ func (f *Fake) local(name string) bool {
 	return !strings.Contains(name, ".") || slices.ContainsFunc([]string{"local", "home.arpa", "internal", "localhost", "test", "invalid"}, under)
 }
 
+func (f *Fake) TestDNSSEC(context.Context) (model.DNSSECTestResult, error) {
+	return model.DNSSECTestResult{Status: "could_not_run", Summary: "DNSSEC check could not run."}, nil
+}
+
 func (f *Fake) Trace(ctx context.Context, r model.TraceRequest) (model.TraceResult, error) {
 	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Name), "."))
 	if name == "" {

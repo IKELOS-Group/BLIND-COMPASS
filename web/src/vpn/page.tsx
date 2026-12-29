@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { call, describe } from '../api'
 import { diagnose, newMullvad, type Fix } from '../logic/diagnose'
-import { effectiveRouteFilter, filterRoutes, liveRoutes, routeKey, sortRoutes, usableRoutes, type RouteFilter } from '../logic/routes'
+import { effectiveRouteFilter, filterRoutes, liveRoutes, routeKey, routeState, sortRoutes, usableRoutes, type RouteFilter } from '../logic/routes'
 import type { DaemonStatus, EgressStatus, Location, Preview, Route, RouteReport, Server, Settings } from '../logic/types'
 import { usePair } from '../pair'
 import { NodeSwitcher, PeerUnavailable, SharedReadOnly } from '../pair-status'
@@ -43,7 +43,7 @@ export function VPN() {
   const d = useVpnDraft()
   const status = useNodeFeed<DaemonStatus>('/status', 5000)
   const egress = useNodeFeed<EgressStatus>('/egress', 3000)
-  const upstream = useNodeFeed<{ routes: Route[]; stranded?: Record<string, RouteReport> }>('/upstream', 5000)
+  const upstream = useNodeFeed<{ routes: Route[]; stranded?: Record<string, RouteReport>; backup_disjoint?: Record<string, boolean> }>('/upstream', 5000)
   const servers = useNodeFeed<Server[]>('/servers', 4000)
   const events = useNodeFeed<Event[]>('/events?limit=100', 4000)
   const history = useNodeFeed<History[]>('/upstream/history', 10000)
@@ -85,9 +85,11 @@ export function VPN() {
     )
 
   const routes = liveRoutes(upstream.data?.routes, egress.data?.tunnels)
-  const activeRoutes = sortRoutes(usableRoutes(routes))
-  const effectiveFilter = effectiveRouteFilter(chosen, activeRoutes.length, routes.length - activeRoutes.length)
-  const visibleRoutes = sortRoutes(filterRoutes(routes, effectiveFilter))
+  const keyStates = routes.filter((r) => routeState(r).keyStatus)
+  const pathRoutes = routes.filter((r) => !routeState(r).keyStatus)
+  const activeRoutes = sortRoutes(usableRoutes(pathRoutes))
+  const effectiveFilter = effectiveRouteFilter(chosen, activeRoutes.length, pathRoutes.length - activeRoutes.length)
+  const visibleRoutes = sortRoutes(filterRoutes(pathRoutes, effectiveFilter))
   const isVisible = (key: string) => visibleRoutes.some((r) => routeKey(r) === key)
   const firstActiveKey = activeRoutes[0] ? routeKey(activeRoutes[0]) : ''
   const shownTableRoute = isVisible(selected) ? selected : isVisible(firstActiveKey) ? firstActiveKey : visibleRoutes[0] ? routeKey(visibleRoutes[0]) : ''
@@ -167,10 +169,11 @@ export function VPN() {
       <section class="pane area-paths" aria-label="Paths and routes">
         <Paths routes={activeRoutes} empty={noRoutes} selected={shownPathRoute} onSelect={setSelected} />
         <Routes
-          routes={routes} visible={visibleRoutes} activeCount={activeRoutes.length}
+          routes={pathRoutes} keyStates={keyStates} visible={visibleRoutes} activeCount={activeRoutes.length}
           chosen={chosen} effectiveFilter={effectiveFilter} onFilter={setRouteFilter}
           empty={noRoutes} history={history.data ?? []} selected={shownTableRoute} onSelect={setSelected}
           tunnels={new Set(routes.map((r) => r.tunnel_id)).size} error={upstream.error}
+          backupDisjoint={upstream.data?.backup_disjoint} stranded={upstream.data?.stranded}
         />
       </section>
       <section class="pane area-settings" aria-label="Settings">

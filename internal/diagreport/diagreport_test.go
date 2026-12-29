@@ -129,8 +129,8 @@ func TestEvaluateAndPreflight(t *testing.T) {
 	}
 	if !slices.Equal(ids, []string{
 		model.CheckConnectivity, model.CheckTunnelHealth, model.CheckPrivateResolution, model.CheckOperatorSeparation,
-		model.CheckListReadiness, model.CheckDNSListeners, model.CheckStorage,
-	}) || !slices.Equal(states, []string{"ok", "ok", "ok", "ok", "ok", "ok", "bad"}) || report.Overall != "bad" {
+		model.CheckListReadiness, model.CheckDNSListeners, model.CheckStorage, model.CheckDNSSEC,
+	}) || !slices.Equal(states, []string{"ok", "ok", "ok", "ok", "ok", "ok", "bad", "warn"}) || report.Overall != "bad" {
 		t.Fatalf("unexpected order or health: %+v", report)
 	}
 	in.Daemon.DirectEgress = true
@@ -147,6 +147,51 @@ func TestEvaluateAndPreflight(t *testing.T) {
 	in.Upstream.Routes[0].RelayOperator = "a"
 	if got := Evaluate(in).Checks[3]; got.Status != "bad" {
 		t.Errorf("common operators accepted: %+v", got)
+	}
+}
+
+func TestOperatorSeparationReportsMissingRoutePair(t *testing.T) {
+	in := Input{
+		Upstream: model.UpstreamStatus{
+			Hops: model.TwoHop,
+			Routes: []model.RouteStatus{{
+				State: "active", RouteInfo: model.RouteInfo{TunnelID: "wg-1", Protocol: "dnscrypt",
+					VPNOperator: "vpn", ResolverOperator: "resolver"},
+			}},
+			Stranded: map[string]model.RouteReport{
+				"wg-1": {Admitted: 1, Fault: model.FaultInsufficientDisjointRoutes},
+			},
+		},
+		Events: []model.Event{{Kind: "route", Code: string(model.FaultInsufficientDisjointRoutes)}},
+	}
+	check := operatorSeparation(in.Upstream)
+	if check.Status != "warn" || !strings.Contains(check.Summary, "two operator-disjoint") {
+		t.Fatalf("route minimum warning = %+v", check)
+	}
+	if got := privateResolution(in); got.Status != "bad" {
+		t.Fatalf("a stranded tunnel counted as serving private resolution: %+v", got)
+	}
+	var events strings.Builder
+	writeEvents(&events, in)
+	if !strings.Contains(events.String(), string(model.FaultInsufficientDisjointRoutes)) {
+		t.Fatalf("missing degraded code from sanitized events: %s", events.String())
+	}
+}
+
+func TestSupportReportExplainsSeparationEvents(t *testing.T) {
+	for code, explanation := range map[string]string{
+		"network_unknown":              "A relay or resolver address was not found in the built-in network table.",
+		"network_overlap":              "The relay and resolver share a network.",
+		"vpn_network_unknown":          "The VPN endpoint address was not found in the built-in network table.",
+		"vpn_network_overlap":          "The VPN endpoint shares a network with another hop.",
+		"insufficient_disjoint_routes": "The tunnel needs two routes, and no operator may appear in both of them in any role.",
+		"odoh_key_disagreement":        "VPN exits returned different ODoH keys. New confirmations are paused for one hour.",
+	} {
+		var out strings.Builder
+		writeEvents(&out, Input{Events: []model.Event{{Kind: "route", Code: code, Message: "private message"}}})
+		if !strings.Contains(out.String(), " / "+code+" ") || !strings.Contains(out.String(), explanation) || strings.Contains(out.String(), "private message") {
+			t.Errorf("separation event %q was not safely explained: %s", code, out.String())
+		}
 	}
 }
 
@@ -171,12 +216,14 @@ func TestSupportReportSanitization(t *testing.T) {
 			Message: "Bearer token-secret and query.example at [2001:db8::2]:443 from 10.0.0.3:53",
 		}, {
 			Last: now, Kind: "sensitive-kind", Code: "sensitive-code",
+		}, {
+			Last: now, Level: model.EventWarn, Kind: "route", Code: "dnssec",
 		}},
 		BackupSchedule: &model.BackupScheduleStatus{Enabled: true, LastFile: "sensitive-filename", LastError: "sensitive-error"},
 	}
 	got := BuildSupportReport(in)
 	if got.Product != model.FullProductName || got.Filename != "blind-compass-support-20261228T123045Z.txt" ||
-		got.Version != "0.1.0-alpha.1" || len(got.Diagnostics.Checks) != 7 || len(got.Included) == 0 || len(got.Redacted) == 0 {
+		got.Version != "0.1.0-alpha.1" || len(got.Diagnostics.Checks) != 8 || len(got.Included) == 0 || len(got.Redacted) == 0 {
 		t.Fatalf("unexpected report metadata: %+v", got)
 	}
 	for _, secret := range []string{"client.home.arpa", "127.0.0.1", "::1", "2001:db8::2", "10.0.0.3", "100.64.1.2", "username", "password@",
@@ -191,7 +238,7 @@ func TestSupportReportSanitization(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"<loopback>:53", "<loopback>:8053", "<redacted-ip>:443", "<cgnat-ip>:51820", "<private-ip>:53",
-		"<custom-https-url>", "<local-file-url>", "hagezi-normal: 25 rules", "mullvad", "no_reply"} {
+		"<custom-https-url>", "<local-file-url>", "hagezi-normal: 25 rules", "mullvad", "no_reply", "route / dnssec"} {
 		if !strings.Contains(got.Text, want) {
 			t.Errorf("report missing %q", want)
 		}

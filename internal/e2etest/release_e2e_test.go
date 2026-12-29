@@ -11,9 +11,11 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -31,6 +33,7 @@ import (
 	"blind-compass/internal/app"
 	"blind-compass/internal/homelan"
 	"blind-compass/internal/model"
+	"blind-compass/internal/store"
 	"blind-compass/internal/upstream/upstreamtest"
 )
 
@@ -199,16 +202,23 @@ func TestE2E_HomeLANConsoleCertPersistenceInstallerContractAndTrustedReplacement
 
 func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRestore(t *testing.T) {
 	// First verify that --allow-direct-egress CANNOT satisfy the wizard's VPN verification step!
-	directResolver, err := upstreamtest.NewResolver(2, "direct-resolver", upstreamtest.StaticHandler)
+	directResolver, err := upstreamtest.NewResolver(2, "direct-resolver", testTree.Handler(upstreamtest.StaticHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(directResolver.Close)
-	directUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// One port for both, as a resolver serves: large answers fall back to TCP.
+	var directUDP net.PacketConn
+	var directTCP net.Listener
+	for range 20 {
+		if directTCP, err = net.Listen("tcp4", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		if directUDP, err = net.ListenPacket("udp4", directTCP.Addr().String()); err == nil {
+			break
+		}
+		directTCP.Close()
 	}
-	directTCP, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +231,7 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 		Stamp:    directResolver.Stamp(directUDP.LocalAddr().String()),
 		Operator: "direct-res-op",
 	}}
+	directCfg.Upstream.Resolvers = append(directCfg.Upstream.Resolvers, upstreamtest.AlternateOperator(directCfg.Upstream.Resolvers[0]))
 	directApp, _ := startTestApp(t, directCfg, func(o *app.Options) {
 		o.Startup = model.StartupOptions{AllowDirectEgress: true}
 	})
@@ -244,7 +255,9 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 		Subnet:    netip.MustParsePrefix("127.0.0.0/8"),
 		Interface: "eth0",
 	}
-	srcApp, _ := startTestApp(t, nil, func(o *app.Options) {
+	initial := store.DefaultConfig()
+	initial.Listeners[0].Address = "127.0.0.1:0"
+	srcApp, _ := startTestApp(t, initial, func(o *app.Options) {
 		o.DataDir = srcDir
 		o.HomeLAN = homeOpts
 		o.Version = "0.1.0-alpha.1"
@@ -291,10 +304,10 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 	}
 	client.getJSON(t, baseURL+"/api/v1/config", http.StatusOK, &cfgResp)
 	upCfg := cfgResp.Config.Upstream
-	upCfg.MaxRTTMillis = 1000
+	upCfg.MaxRTTMillis, upCfg.BackupMaxRTTMillis = 1000, 1000
 	upCfg.Exclusive = true
-	upCfg.Relays = []model.HopStamp{ps.relayStamp()}
-	upCfg.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	upCfg.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	upCfg.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 	var applyRes model.ApplyResult
 	client.putSection(t, baseURL+"/api/v1/config/upstream", csrf, cfgResp.Revision, upCfg, &applyRes)
 
@@ -327,12 +340,7 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 	}
 
 	// Step 3: Confirm LAN DNS on an explicit free UDP/TCP port with Balanced profile + Maximum Privacy!
-	probeLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	freePort := probeLn.Addr().(*net.TCPAddr).Port
-	probeLn.Close()
+	freePort := reserveDualStackLoopbackPort(t)
 
 	var lanRes model.LANConfirmResult
 	client.postJSON(t, baseURL+"/api/v1/onboarding/confirm-lan-dns", csrf, model.LANConfirmRequest{
@@ -382,11 +390,11 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 		t.Fatalf("unexpected completed onboarding state: %+v", finalOnb)
 	}
 
-	// Step 6: Diagnostics (7 health checks) & Sanitized Support Report (zero secret/query/IP leakage).
+	// Step 6: Diagnostics (8 health checks) & Sanitized Support Report (zero secret/query/IP leakage).
 	var diag model.DiagnosticsReport
 	client.getJSON(t, baseURL+"/api/v1/diagnostics", http.StatusOK, &diag)
-	if len(diag.Checks) != 7 {
-		t.Fatalf("expected 7 health checks, got %d: %+v", len(diag.Checks), diag.Checks)
+	if len(diag.Checks) != 8 {
+		t.Fatalf("expected 8 health checks, got %d: %+v", len(diag.Checks), diag.Checks)
 	}
 	var sup model.SupportReport
 	client.getJSON(t, baseURL+"/api/v1/support-report", http.StatusOK, &sup)
@@ -413,7 +421,7 @@ func TestE2E_WizardVPNDirectRejectMaxPrivacyDeviceDiagnosticsAndCleanMachineRest
 
 	// Brand-new replacement machine with completely separate DataDir and vault.key!
 	dstDir := t.TempDir()
-	dstApp, _ := startTestApp(t, nil, func(o *app.Options) {
+	dstApp, _ := startTestApp(t, initial, func(o *app.Options) {
 		o.DataDir = dstDir
 		o.HomeLAN = homeOpts
 		o.Version = "0.1.0-alpha.1"
@@ -573,4 +581,31 @@ func makeTestIPCert(t *testing.T, ip net.IP) (certPEM, keyPEM []byte, fp string)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 		homelan.FormatFingerprintSHA256(der)
+}
+
+// reserveDualStackLoopbackPort finds a loopback port free on both TCP and UDP
+// outside the OS ephemeral range (32768-60999 on Linux) so concurrent :0 binds
+// and outbound dials cannot steal it before the server binds.
+func reserveDualStackLoopbackPort(t *testing.T) int {
+	t.Helper()
+	const base, span = 20000, 12000
+	start := mathrand.IntN(span)
+	for i := range span {
+		port := base + (start+i)%span
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp4", addr)
+		if err != nil {
+			continue
+		}
+		pc, err := net.ListenPacket("udp4", addr)
+		if err != nil {
+			ln.Close()
+			continue
+		}
+		pc.Close()
+		ln.Close()
+		return port
+	}
+	t.Fatal("no free non-ephemeral loopback TCP+UDP port available")
+	return 0
 }

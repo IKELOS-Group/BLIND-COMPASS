@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { compareRoutes, effectiveRouteFilter, filterRoutes, liveRoutes, routeKey, sortRoutes, usableRoutes } from '../src/logic/routes.ts'
+import { backupDisjointExits, compareRoutes, effectiveRouteFilter, filterRoutes, liveRoutes, routeKey, routeState, sortRoutes, usableRoutes } from '../src/logic/routes.ts'
 
 interface TestRoute {
   tunnel_id: string; relay: string; resolver: string; state: string; ewma_ms: number; queries?: number
@@ -8,6 +8,18 @@ interface TestRoute {
 
 const route = (resolver: string, over: Partial<TestRoute> = {}): TestRoute => ({
   tunnel_id: 'exit-a', relay: 'relay-a', resolver, state: 'active', ewma_ms: 20, queries: 0, ...over,
+})
+
+test('labels ODoH key status separately from route quarantine', () => {
+  const state = (reason: string) => routeState({ protocol: 'odoh', relay: '', state: 'quarantined', reason })
+  assert.equal(state('waiting: target key not fetched yet (needs an admitted DNSCrypt route)').label, 'Waiting for key')
+  assert.equal(state('waiting: target key needs a matching fetch from a distinct VPN exit').label, 'Waiting for second exit')
+  assert.equal(state('waiting: target key needs a matching fetch from a distinct VPN exit (other exits are in the same network)').label, 'Same exit network')
+  assert.equal(state('waiting: no current target key has agreement from two distinct VPN exits').label, 'Waiting for key')
+  assert.equal(state('waiting: config fetch failed').label, 'Waiting for key')
+  assert.equal(state('ODoH target key is untrusted after repeated disagreement between exits').label, 'Key cooldown')
+  assert.equal(state('ODoH needs "dnscrypt" in protocols as well: without it no hostname can be resolved').label, 'Needs DNSCrypt')
+  assert.equal(state('VPN and resolver share a network').label, 'quarantined')
 })
 
 test('liveRoutes keeps routes of existing tunnels in feed order regardless of state', () => {
@@ -92,4 +104,12 @@ test('sortRoutes puts live failures ahead of probe rejections, then sorts by rou
     sortRoutes([waitingForKey, probeOtherTunnel, liveUnknown, probeNegativeMs, probeSecond, liveSlow, probeFirst, probeFast, liveFast]),
     [liveFast, liveSlow, liveUnknown, probeFast, probeFirst, probeSecond, probeOtherTunnel, probeNegativeMs, waitingForKey],
   )
+})
+
+test('a backup route sorts after its exit’s primaries, and the exit is named', () => {
+  const fast = { tunnel_id: 't1', tunnel_name: 'Dallas', relay: 'a', resolver: 'b', state: 'active', ewma_ms: 60 }
+  const backup = { ...fast, relay: 'c', backup: true, ewma_ms: 20 }
+  assert.deepEqual(sortRoutes([backup, fast]), [fast, backup])
+  assert.deepEqual(backupDisjointExits([fast, backup], { t1: true }), ['Dallas'])
+  assert.deepEqual(backupDisjointExits([fast, backup], undefined), [])
 })

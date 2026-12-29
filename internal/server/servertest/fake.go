@@ -487,6 +487,10 @@ type egress struct{ f *Fake }
 
 func (e egress) Acquire(context.Context) (model.EgressLease, error) { return nil, model.ErrNoEgress }
 
+func (e egress) AcquireTunnel(context.Context, string) (model.EgressLease, error) {
+	return nil, model.ErrNoEgress
+}
+
 func sampleRoute() *model.RouteInfo {
 	r := routeStatus(0, "us-dal-wg-001-6", "us-dal-wg-001").RouteInfo
 	return &r

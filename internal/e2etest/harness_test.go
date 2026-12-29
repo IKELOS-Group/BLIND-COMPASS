@@ -17,6 +17,7 @@ import (
 	"github.com/miekg/dns"
 
 	"blind-compass/internal/app"
+	"blind-compass/internal/dns/dnssec/dnssectest"
 	"blind-compass/internal/model"
 	"blind-compass/internal/store"
 	"blind-compass/internal/upstream/upstreamtest"
@@ -25,7 +26,7 @@ import (
 
 var (
 	relayTunnelIP    = netip.MustParseAddr("10.99.0.1")
-	resolverTunnelIP = netip.MustParseAddr("10.99.0.2")
+	resolverTunnelIP = netip.MustParseAddr("203.0.113.2")
 )
 
 const (
@@ -34,7 +35,7 @@ const (
 )
 
 // peerStack is an in-process WireGuard peer whose virtual netstack hosts both
-// a DNSCrypt relay (10.99.0.1:4443) and a DNSCrypt resolver (10.99.0.2:4444),
+// a DNSCrypt relay (10.99.0.1:4443) and a DNSCrypt resolver (203.0.113.2:4444),
 // with inspecting wrappers that record peer IPs and raw bytes.
 type peerStack struct {
 	peer     *vpntest.Peer
@@ -47,6 +48,7 @@ type peerStack struct {
 }
 
 func newPeerStack(t *testing.T, handler upstreamtest.Handler) *peerStack {
+	handler = testTree.Handler(handler)
 	t.Helper()
 	peer := vpntest.NewPeer(t, relayTunnelIP, resolverTunnelIP)
 
@@ -125,6 +127,7 @@ func (ps *peerStack) resolverStamp() model.HopStamp {
 // shareResolverKey makes dst share src's exact DNSCrypt resolver stamp and
 // keypair so two WireGuard peers can serve the identical configured stamp.
 func newSharedPeerStacks(t *testing.T, count int, handler upstreamtest.Handler) ([]*peerStack, model.HopStamp, model.HopStamp) {
+	handler = testTree.Handler(handler)
 	t.Helper()
 	// Create one shared mock resolver keypair per peer by running a single
 	// upstreamtest.Resolver served across each peer's netstack? No: each peer
@@ -202,6 +205,17 @@ func plainProfile(t *testing.T, p *vpntest.Peer, name string) (model.WireGuardPr
 	return prof, string(rawKey)
 }
 
+// testTree is the signed root the mock resolvers serve. Validation stays on in
+// the suite: unsigned fixtures are provably insecure below this root.
+var testTree = func() *dnssectest.Tree {
+	tree := dnssectest.New()
+	tree.AddAdmissionRecords()
+	for i := range lyingNames {
+		tree.Add(signedName(i) + " 300 IN A " + signedAddress)
+	}
+	return tree
+}()
+
 func baseTestConfig() *model.Config {
 	cfg := store.DefaultConfig()
 	cfg.Listeners = []model.ListenerConfig{
@@ -213,7 +227,7 @@ func baseTestConfig() *model.Config {
 	cfg.VPN.MinInterval = model.Duration(10 * time.Minute)
 	cfg.VPN.MaxInterval = model.Duration(20 * time.Minute)
 	cfg.VPN.DrainGrace = model.Duration(2 * time.Second)
-	cfg.Upstream.MaxRTTMillis = 1000
+	cfg.Upstream.MaxRTTMillis, cfg.Upstream.BackupMaxRTTMillis = 1000, 1000
 	cfg.Upstream.RetryAfter = model.Duration(400 * time.Millisecond)
 	cfg.Upstream.Exclusive = true
 	return cfg
@@ -235,8 +249,9 @@ func startTestApp(t *testing.T, cfg *model.Config, customize func(*app.Options))
 		VPNStaleAfter:            30 * time.Second,
 		VPNRetryMin:              100 * time.Millisecond,
 		VPNRetryMax:              400 * time.Millisecond,
+		UpstreamLookupASN:        upstreamtest.FixtureASN,
 		UpstreamProbeNames:       []string{"probe.example"},
-		UpstreamSignedName:       "signed.example",
+		UpstreamSignedName:       dnssectest.SignedName,
 		UpstreamAdmitTimeout:     6 * time.Second,
 		UpstreamMaintainInterval: 200 * time.Millisecond,
 		CatalogRefreshInterval:   -1,
@@ -250,6 +265,9 @@ func startTestApp(t *testing.T, cfg *model.Config, customize func(*app.Options))
 		t.Fatalf("app.New: %v", err)
 	}
 	if cfg != nil {
+		if cfg.DNSSEC.TrustAnchors == nil {
+			cfg.DNSSEC.TrustAnchors = []string{testTree.Anchor()}
+		}
 		if _, err := a.Store().Apply(context.Background(), cfg, model.ApplyOptions{}); err != nil {
 			_ = a.Close()
 			t.Fatalf("store.Apply: %v", err)

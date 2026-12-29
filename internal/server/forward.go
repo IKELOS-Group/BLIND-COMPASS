@@ -32,6 +32,7 @@ var replicatedSections = map[string]bool{
 	"protections":       true,
 	"upstream":          true,
 	"cache":             true,
+	"dnssec":            true,
 	"vpn":               true,
 	"archive":           true,
 	"assistant":         true,
@@ -533,6 +534,10 @@ func (s *Server) forwardConfigApply(w http.ResponseWriter, r *http.Request, next
 		return
 	}
 	if who(r).scope < scopeAdmin {
+		if sectionChanged(localNorm, nextNorm, s.opts.Vault, "dnssec") {
+			fail(w, http.StatusForbidden, dnssecAdminRequired)
+			return
+		}
 		if haChanged || tlsChanged || (!localNorm.Telemetry.PersistQueries && nextNorm.Telemetry.PersistQueries) {
 			fail(w, http.StatusForbidden, "changing authentication, HA or TLS, or enabling query persistence needs admin scope")
 			return

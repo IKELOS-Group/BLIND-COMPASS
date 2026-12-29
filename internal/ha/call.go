@@ -437,6 +437,9 @@ func (p *primary) applyAuthChecked(ctx context.Context, cfg, next *model.Config,
 	if err != nil {
 		return authApplyReply(dry, err)
 	}
+	if scope != "admin" && slices.Contains(dry.Changes, "dnssec: updated") {
+		return authForwardResponse{Status: http.StatusForbidden, Error: "changing DNSSEC settings needs admin scope"}
+	}
 	if slices.ContainsFunc(dry.Changes, model.IsAuthChange) {
 		if scope != "admin" {
 			return authForwardResponse{Status: http.StatusForbidden, Error: "changing authentication needs admin scope"}

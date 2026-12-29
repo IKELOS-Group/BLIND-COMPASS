@@ -80,7 +80,7 @@ function chooseStep(oldestMs: number, newestMs: number): number {
 }
 
 const emptyBucket = (atMs: number): OverviewBucket => ({
-  at: new Date(atMs).toISOString(), total: 0, blocked: 0, blocked_by_protections: 0, cached: 0, authoritative: 0, upstream: 0, failed: 0, avg_ms: 0,
+  at: new Date(atMs).toISOString(), total: 0, blocked: 0, blocked_by_protections: 0, cached: 0, authoritative: 0, upstream: 0, failed: 0, bogus: 0, avg_ms: 0,
 })
 
 /** One bucket per step from `from` to `to`, with zeros where nothing was recorded. */
@@ -197,7 +197,7 @@ export function buildOverviewFromEvents(events: QueryEvent[], topLimit = 10): Ov
 
   const totals: OverviewTotals = {
     total: 0, blocked: 0, blocked_by_protections: 0, blocked_by_lists_rules: 0, cached: 0, stale: 0,
-    authoritative: 0, rewritten: 0, upstream: 0, failed: 0, refused: 0, avg_ms: 0,
+    authoritative: 0, rewritten: 0, upstream: 0, failed: 0, refused: 0, secure: 0, bogus: 0, avg_ms: 0,
   }
   const buckets = new Map<number, OverviewBucket>()
   let ms = 0
@@ -206,6 +206,11 @@ export function buildOverviewFromEvents(events: QueryEvent[], topLimit = 10): Ov
     let b = buckets.get(atMs)
     if (!b) buckets.set(atMs, (b = emptyBucket(atMs)))
     totals.total++
+    if (e.verdict === 'secure') totals.secure = (totals.secure ?? 0) + 1
+    if (e.verdict === 'bogus') {
+      totals.bogus = (totals.bogus ?? 0) + 1
+      b.bogus = (b.bogus ?? 0) + 1
+    }
     b.total++
     ms += e.ms
     b.avg_ms += e.ms // a sum until the loop ends
@@ -247,7 +252,7 @@ export function buildOverviewFromEvents(events: QueryEvent[], topLimit = 10): Ov
   const to = timed.length ? new Date(newest).toISOString() : ''
   const series = [...buckets].sort((a, b) => a[0] - b[0]).map(([, b]) => ({ ...b, avg_ms: b.avg_ms / b.total }))
   return {
-    from, to, step_seconds: step, retention_days: 0, totals,
+    from, to, step_seconds: step, retention_days: 0, dnssec_available: true, totals,
     series: zeroFill(series, from, to, step),
     top_clients: topClients(sample, topLimit),
     top_lookups: topNames(sample, topLimit),

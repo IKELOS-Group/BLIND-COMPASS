@@ -29,8 +29,9 @@ type Row struct {
 }
 
 type SearchResult struct {
-	Rows []Row   `json:"rows"`
-	Next *Cursor `json:"next"`
+	Rows            []Row   `json:"rows"`
+	Next            *Cursor `json:"next"`
+	DNSSECAvailable bool    `json:"dnssec_available"`
 }
 
 type TopRequest struct {
@@ -164,17 +165,25 @@ func (a *Archive) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 		params.Set("param_before_event_id", strconv.FormatUint(c.EventID, 10))
 		where += " AND " + beforeCursor
 	}
-	rows, err := readRows[wireEvent](ctx, s, searchSQL(s.table, where), params, limit+1)
-	if isMissingClientNameErr(err) {
-		if req.Filter.ClientName != "" {
+	withClientName, withDNSSEC := true, true
+	var rows []wireEvent
+	for {
+		rows, err = readRows[wireEvent](ctx, s, searchSQL(s.table, where, withClientName, withDNSSEC), params, limit+1)
+		missingClientName := isMissingColumnErr(err, "client_name")
+		if missingClientName && req.Filter.ClientName != "" {
 			return SearchResult{}, invalid("Lookup Archive table does not have client_name yet; upgrade or grant ALTER ADD COLUMN on the Primary")
 		}
-		rows, err = readRows[wireEvent](ctx, s, searchLegacySQL(s.table, where), params, limit+1)
+		missingDNSSEC := isMissingColumnErr(err, "verdict", "do", "cd", "ad", "ede")
+		if !(withClientName && missingClientName || withDNSSEC && missingDNSSEC) {
+			break
+		}
+		withClientName = withClientName && !missingClientName
+		withDNSSEC = withDNSSEC && !missingDNSSEC
 	}
 	if err != nil {
 		return SearchResult{}, err
 	}
-	out := SearchResult{Rows: make([]Row, 0, min(limit, len(rows)))}
+	out := SearchResult{Rows: make([]Row, 0, min(limit, len(rows))), DNSSECAvailable: withDNSSEC}
 	for _, r := range rows[:min(limit, len(rows))] {
 		e := r.QueryEvent
 		e.ID, e.Answers = r.EventID, r.Answers
@@ -212,7 +221,7 @@ func (a *Archive) Top(ctx context.Context, req TopRequest) (Groups, error) {
 	}
 	params.Set("param_limit", strconv.Itoa(limit))
 	rows, err := readRows[Group](ctx, s, topSQL(s.table, where, key), params, limit)
-	if isMissingClientNameErr(err) {
+	if isMissingColumnErr(err, "client_name") {
 		if req.Filter.ClientName != "" || req.By == "client_name" {
 			return Groups{}, invalid("Lookup Archive table does not have client_name yet; upgrade or grant ALTER ADD COLUMN on the Primary")
 		}
@@ -247,7 +256,7 @@ func (a *Archive) NewKeys(ctx context.Context, req NewRequest) (Groups, error) {
 	params.Set("param_retention_days", strconv.Itoa(s.cfg.RetentionDays))
 	params.Set("param_limit", strconv.Itoa(limit))
 	rows, err := readRows[Group](ctx, s, newSQL(s.table, where, key), params, limit)
-	if isMissingClientNameErr(err) && (req.Filter.ClientName != "" || req.By == "client_name") {
+	if isMissingColumnErr(err, "client_name") && (req.Filter.ClientName != "" || req.By == "client_name") {
 		return Groups{}, invalid("Lookup Archive table does not have client_name yet; upgrade or grant ALTER ADD COLUMN on the Primary")
 	}
 	return Groups{Rows: rows}, err
@@ -273,7 +282,7 @@ func (a *Archive) Series(ctx context.Context, req SeriesRequest) (SeriesResult, 
 	const limit = 2000
 	params.Set("param_limit", strconv.Itoa(limit))
 	points, err := readRows[Point](ctx, s, seriesSQL(s.table, where, key), params, limit)
-	if isMissingClientNameErr(err) && req.Filter.ClientName != "" {
+	if isMissingColumnErr(err, "client_name") && req.Filter.ClientName != "" {
 		return SeriesResult{}, invalid("Lookup Archive table does not have client_name yet; upgrade or grant ALTER ADD COLUMN on the Primary")
 	}
 	return SeriesResult{Points: points}, err
@@ -295,6 +304,11 @@ func readRows[T any](ctx context.Context, s *shipper, sql string, params url.Val
 	params.Set("output_format_json_quote_64bit_integers", "0")
 	data, err := s.client.do(ctx, sql, params, nil, true)
 	if err != nil {
+		for _, field := range []string{"verdict", "ede"} {
+			if params.Has("param_"+field) && isMissingColumnErr(err, field) {
+				return nil, invalid("Lookup Archive table does not have " + field + " yet; upgrade or grant ALTER ADD COLUMN on the Primary")
+			}
+		}
 		return nil, err
 	}
 	var response struct {

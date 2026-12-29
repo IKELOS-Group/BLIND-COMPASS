@@ -36,6 +36,7 @@ Record the tested version, environment and result for each check. Use synthetic 
 - [ ] Install from scratch on Linux ARM64.
 - [ ] Open the console by LAN IP and port from another device, verify its certificate and complete setup without SSH forwarding.
 - [ ] Test Mullvad and a generic WireGuard profile with a real provider.
+- [ ] Verify local DNSSEC validation, the **DNSSEC** self-test, live ODoH key confirmation across two VPN exits, and primary/backup route failover against live resolvers.
 - [ ] Interrupt the VPN. Confirm a fresh, uncached external lookup fails closed with default settings and recovers when service resumes.
 - [ ] Time a beginner getting one device working within [15 minutes](adr/0003-first-device.md#acceptance-target) with VPN credentials ready.
 - [ ] Restore a portable encrypted backup on a clean machine without access to the original volume.

@@ -36,6 +36,7 @@ type replica struct {
 	Protections    model.ProtectionsConfig `json:"protections"`
 	Upstream       model.UpstreamConfig    `json:"upstream"`
 	Cache          model.CacheConfig       `json:"cache"`
+	DNSSEC         *model.DNSSECConfig     `json:"dnssec,omitempty"`
 	VPN            model.VPNConfig         `json:"vpn"`
 	AuthReplicated bool                    `json:"auth_replicated,omitempty"`
 	Auth           model.AuthConfig        `json:"auth,omitempty"`
@@ -82,7 +83,7 @@ func makeSnapshot(ctx context.Context, store model.ConfigStore, localVault model
 		ReverseResolvers: cfg.ReverseResolvers,
 		Blocklists:       cfg.Blocklists, Rules: cfg.Rules, Blocking: cfg.Blocking,
 		Protections: cfg.Protections,
-		Upstream:    cfg.Upstream, Cache: cfg.Cache, VPN: c.VPN, Auth: c.Auth, Archive: c.Archive, Assistant: c.Assistant,
+		Upstream:    cfg.Upstream, Cache: cfg.Cache, DNSSEC: &cfg.DNSSEC, VPN: c.VPN, Auth: c.Auth, Archive: c.Archive, Assistant: c.Assistant,
 	}}, nil
 }
 
@@ -141,6 +142,9 @@ func (r *replica) apply(ctx context.Context, store model.ConfigStore) (string, e
 		}
 		next := local.Clone()
 		next.Site, next.Blocking, next.Upstream, next.Cache = r.Site, r.Blocking, r.Upstream, r.Cache
+		if r.DNSSEC != nil {
+			next.DNSSEC = r.DNSSEC.Clone()
+		}
 		next.Protections = r.Protections
 		next.ReverseResolvers = r.ReverseResolvers
 		next.Archive = r.Archive

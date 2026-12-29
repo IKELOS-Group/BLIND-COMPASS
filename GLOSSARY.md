@@ -46,7 +46,16 @@ The middle hop that forwards an encrypted lookup to a **Resolver** without readi
 The last hop that reads the name and returns an answer. It sees the **Relay** as the sender.
 
 **Route**:
-One **Relay** and **Resolver** combination used through a particular **Tunnel**.
+One **Relay** and **Resolver** combination used through a particular **Tunnel**. In the default 3-hop mode, the VPN **Exit**, **Relay**, and **Resolver** must each have a distinct operator, ASN, and network prefix (`/24` for IPv4, `/48` for IPv6).
+
+**Backup Route**:
+A slower **Route** that passes every admission check except the primary latency limit (`upstream.max_rtt_ms`, default `90` ms) while staying within `upstream.backup_max_rtt_ms` (default `600` ms). It carries no normal traffic; it is used to retry failed or bogus lookups over different operators, and as a last resort if every primary route fails.
+
+**Trust Anchor**:
+A DNSSEC `DS` record that starts the chain of trust used for local validation. By default Blind Compass uses the compiled-in IANA root anchors.
+
+**Negative Trust Anchor**:
+A domain below which Blind Compass skips DNSSEC validation so you can reach a site whose own DNSSEC signatures are broken. Use it sparingly and temporarily.
 
 ### Filtering and recovery
 

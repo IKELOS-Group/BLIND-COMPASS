@@ -51,7 +51,12 @@ const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? o
 const town = (name: string) => name.split(',')[0]
 const listed = (names: string[]) => (names.length < 3 ? names.join(' and ') : names.slice(0, -1).join(', ') + ' and ' + names.at(-1))
 
-const routeFaults: FaultCode[] = ['slow_routes', 'few_operators', 'no_routes', 'routes_lost']
+export const separationFaults: Partial<Record<FaultCode, string>> = {
+  vpn_network_unknown: 'The VPN endpoint address was not found in the built-in network table.',
+  vpn_network_overlap: 'The VPN endpoint shares a network with every otherwise eligible route.',
+  insufficient_disjoint_routes: 'The tunnel needs two routes, and no operator may appear in both of them in any role.',
+}
+const routeFaults = new Set(['slow_routes', 'few_operators', 'no_routes', 'routes_lost', ...Object.keys(separationFaults)])
 const ALT_PORTS = [53, 443, 123]
 
 const withMullvad = (s: Settings, change: Partial<NonNullable<Settings['vpn']['mullvad']>>): Settings =>
@@ -210,7 +215,7 @@ function routeCounts(f: Fault): string {
   if (!r || !r.tested) return ''
   const parts = [
     r.failed && `${r.failed} failed`, r.too_slow && `${r.too_slow} too slow`, r.lossy && `${r.lossy} lost packets`,
-    r.no_dnssec && `${r.no_dnssec} without DNSSEC`,
+    r.no_dnssec && `${r.no_dnssec} failed the DNSSEC test`,
   ].filter(Boolean)
   return ` Tested ${plural(r.tested, 'route')}${parts.length ? ': ' + parts.join(', ') : ''}.`
 }
@@ -223,6 +228,8 @@ function routesProblem(i: Input, fault: Fault, server: string): Problem {
     ? { label: 'Test routes again', kind: 'retest' }
     : { label: `Test ${server}`, kind: 'test', server }
   const set = (change: Partial<Settings['upstream']>) => (s: Settings): Settings => ({ ...s, upstream: { ...s.upstream, ...change } })
+  const separation = separationFaults[fault.code]
+  if (separation) return bad(separation + routeCounts(fault), [retest, ...otherServer(i, server)])
   if (fault.code === 'slow_routes') {
     const best = fault.routes?.best_ms ?? 0
     const limit = fault.routes?.limit_ms || u.max_rtt_ms
@@ -232,7 +239,7 @@ function routesProblem(i: Input, fault: Fault, server: string): Problem {
     if (!best) return bad(summary, [change])
     const next = limitAbove(best)
     // The report may predate a limit that has since been raised past it.
-    const raise: Fix = next > Math.max(limit, u.max_rtt_ms) ? { label: `Raise the limit to ${next} ms`, kind: 'draft', apply: set({ max_rtt_ms: next }) } : change
+    const raise: Fix = next > Math.max(limit, u.max_rtt_ms) ? { label: `Raise the limit to ${next} ms`, kind: 'draft', apply: set({ max_rtt_ms: next, backup_max_rtt_ms: Math.max(next, u.backup_max_rtt_ms) }) } : change
     return bad(`${summary} The fastest of those took ${Math.ceil(best)} ms.`, [raise])
   }
   if (fault.code === 'few_operators') {
@@ -252,6 +259,7 @@ function routesProblem(i: Input, fault: Fault, server: string): Problem {
 /** The daemon names the fault when it gives up on a server; here the tunnel is still up. */
 function strandedBy(r?: RouteReport): FaultCode {
   if (!r) return 'routes_lost'
+  if (r.fault && (r.fault !== 'insufficient_disjoint_routes' || r.admitted > 0)) return r.fault
   if (!r.eligible) return 'few_operators'
   return r.too_slow && r.too_slow * 2 >= r.tested - r.admitted ? 'slow_routes' : 'no_routes'
 }
@@ -280,12 +288,19 @@ export function diagnose(i: Input): Diagnosis {
 
   /** Routes and DNS while egress is up; a tunnel can be up and no lookup able to use it. */
   const judgeRoutes = () => {
-    const dead = active.filter((t) => !usable.some((r) => r.tunnel_id === t.id))
+    const onBackup = active.filter((t) => i.stranded?.[t.id]?.backup_only)
+    const serving = usable.filter((r) => !i.stranded?.[r.tunnel_id] || i.stranded[r.tunnel_id].backup_only)
+    const dead = active.filter((t) => !serving.some((r) => r.tunnel_id === t.id))
     if (!dead.length) {
       state.routes = state.dns = 'ok'
       value.routes = live.length ? `${usable.length} of ${live.length} usable` : 'Passed'
       const rate = Math.round(i.status.lookups_per_minute * 10) / 10
       value.dns = rate ? `${rate} lookups a minute${direct ? ', no VPN' : ''}` : direct ? 'Resolving without a VPN' : 'Outside names resolve'
+      // Lookups are answered, so this is not a fault: the exit is being replaced.
+      if (onBackup.length) {
+        state.routes = 'busy'
+        value.routes = 'Serving from backup route only' + (onBackup.length < active.length ? ` on ${onBackup.length} of ${active.length} exits` : '')
+      }
       return
     }
     // With scatter, lookups are spread over every exit.
@@ -304,10 +319,12 @@ export function diagnose(i: Input): Diagnosis {
     state.routes = 'bad'
     value.routes = some ? `None on ${dead.length} of ${active.length} exits` : live.length ? `0 of ${live.length} usable` : 'None usable'
     if (problem) return
-    problem = routesProblem(i, { code: strandedBy(report), detail: '', at: '', count: 1, routes: report }, t.name)
+    const code = strandedBy(report)
+    problem = routesProblem(i, { code, detail: '', at: '', count: 1, routes: report }, t.name)
     if (some) {
       problem.title = 'Not every exit works'
-      problem.sentence = `${dead.length} of ${active.length} exits ${dead.length === 1 ? 'has' : 'have'} no usable route, so some lookups fail.`
+      const summary = `${dead.length} of ${active.length} exits ${dead.length === 1 ? 'has' : 'have'} no usable route, so some lookups fail.`
+      problem.sentence = separationFaults[code] ? `${summary} ${t.name} cannot serve lookups. ${problem.sentence}` : summary
     }
   }
 
@@ -341,8 +358,8 @@ export function diagnose(i: Input): Diagnosis {
     }
 
     // A first failure with another attempt running is not yet a broken step.
-    const failing = last && (!trying || last.fault.count > 1 || routeFaults.includes(last.fault.code)) ? last : undefined
-    if (failing && routeFaults.includes(failing.fault.code)) {
+    const failing = last && (!trying || last.fault.count > 1 || routeFaults.has(last.fault.code)) ? last : undefined
+    if (failing && routeFaults.has(failing.fault.code)) {
       state.tunnel = 'ok'
       value.tunnel = failing.server
       state.routes = 'bad'

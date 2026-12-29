@@ -45,3 +45,15 @@ No. No activation, license keys, IKELOS accounts, or usage telemetry are require
 ### What happens if my VPN goes down?
 
 Fresh outside lookups fail closed with `SERVFAIL`. Your local zones and valid/stale cached answers (up to `stale_max_age`, default `24h`) keep answering.
+
+### Does Blind Compass validate DNSSEC itself?
+
+Yes, by default (`dnssec.validate: true`). Blind Compass verifies signatures locally instead of trusting the upstream resolver’s `AD` bit. Forged or broken answers return `SERVFAIL` with an Extended DNS Error, and stale cache entries never replace a bogus answer. See [Troubleshooting](troubleshooting.md#a-site-fails-with-servfail-because-its-dnssec-is-broken) if a website breaks its own DNSSEC records.
+
+### What is a Backup Route?
+
+A slower route that passes every check except the primary latency limit (`upstream.max_rtt_ms`, default `90` ms) while staying within `upstream.backup_max_rtt_ms` (default `600` ms). It carries no normal traffic; Blind Compass uses it to retry bogus or failed answers over different operators, and as a last resort if every primary route fails.
+
+### Does Blind Compass support Oblivious DoH (ODoH)?
+
+Yes. Enable `odoh` alongside `dnscrypt` under **VPN & Routes → Settings → Advanced**, and tune `upstream.odoh_share` (default `50%`, or `0` to disable). Before ODoH starts, two VPN exits in different networks must fetch the same target key `2` to `10` minutes apart. ODoH is suspended when direct egress is used.

@@ -29,6 +29,7 @@ type Input struct {
 	BackupSchedule *model.BackupScheduleStatus
 	HomeLAN        *model.HomeLANInfo
 	Port53Check    *model.PreflightCheck
+	DNSSEC         *model.DNSSECTestResult
 }
 
 func Evaluate(in Input) model.DiagnosticsReport {
@@ -44,6 +45,7 @@ func Evaluate(in Input) model.DiagnosticsReport {
 		listReadiness(in),
 		dnsListeners(in),
 		storage(in),
+		dnssecHealth(in.DNSSEC),
 	}
 	overall := "ok"
 	for _, check := range checks {
@@ -55,7 +57,7 @@ func Evaluate(in Input) model.DiagnosticsReport {
 			overall = "warn"
 		}
 	}
-	return model.DiagnosticsReport{GeneratedAt: now.UTC(), Overall: overall, Checks: checks}
+	return model.DiagnosticsReport{GeneratedAt: now.UTC(), Overall: overall, Checks: checks, DNSSEC: in.DNSSEC}
 }
 
 func connectivity(in Input) model.HealthCheck {
@@ -112,7 +114,8 @@ func privateResolution(in Input) model.HealthCheck {
 	}
 	var active int
 	for _, route := range in.Upstream.Routes {
-		if route.State == "active" && !direct[route.TunnelID] && route.VPNOperator != "direct" &&
+		_, stranded := in.Upstream.Stranded[route.TunnelID]
+		if route.State == "active" && !stranded && !direct[route.TunnelID] && route.VPNOperator != "direct" &&
 			encryptedProtocol(route.Protocol) && (in.Upstream.Hops == model.TwoHop || route.Relay != "" || route.RelayOperator != "") {
 			active++
 		}
@@ -136,8 +139,8 @@ func encryptedProtocol(protocol string) bool {
 }
 
 func operatorSeparation(upstream model.UpstreamStatus) model.HealthCheck {
-	check := model.HealthCheck{ID: model.CheckOperatorSeparation, Title: "Operator separation", Status: "ok",
-		Summary: "Active routes use distinct operators for each hop.",
+	check := model.HealthCheck{ID: model.CheckOperatorSeparation, Title: "Operator and network separation", Status: "ok",
+		Summary: "Active routes use distinct operators, ASNs, and network prefixes for their VPN, relay, and resolver hops.",
 	}
 	var active, unknown int
 	for _, route := range upstream.Routes {
@@ -158,12 +161,25 @@ func operatorSeparation(upstream model.UpstreamStatus) model.HealthCheck {
 			unknown++
 		}
 	}
+	for _, fault := range []model.FaultCode{model.FaultVPNNetworkUnknown, model.FaultVPNNetworkOverlap, model.FaultInsufficientDisjointRoutes} {
+		for _, report := range upstream.Stranded {
+			if report.Fault != fault {
+				continue
+			}
+			check.Status = "warn"
+			check.Summary = separationEventText[string(fault)]
+			if fault == model.FaultInsufficientDisjointRoutes {
+				check.Summary = "At least one tunnel lacks two operator-disjoint routes and cannot serve upstream lookups."
+			}
+			return check
+		}
+	}
 	switch {
 	case active == 0 || unknown != 0:
 		check.Status = "warn"
-		check.Summary = "Operator separation could not be confirmed for every active route."
+		check.Summary = "Operator and network separation could not be confirmed for every active route."
 	case upstream.Hops == model.TwoHop:
-		check.Summary = "Active two-hop routes use separate VPN and resolver operators."
+		check.Summary = "Active two-hop routes use distinct operators, ASNs, and network prefixes for the VPN and resolver."
 	}
 	return check
 }

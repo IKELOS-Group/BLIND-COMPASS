@@ -64,6 +64,51 @@ func alias(name, target string) *dns.CNAME {
 	return &dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: target}
 }
 
+func TestPipelineUpstreamADWithoutValidation(t *testing.T) {
+	c := cache.New(model.CacheConfig{}, nil)
+	t.Cleanup(c.Close)
+	p := NewPipeline(Components{
+		Cache: c,
+		Classifier: classifyFunc(func(listener string, _ netip.Addr) (model.ViewConfig, bool) {
+			return model.ViewConfig{Name: listener}, true
+		}),
+		Upstream: upstreamFake{resolve: func(_ context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
+			out := new(dns.Msg).SetReply(q)
+			out.Answer = []dns.RR{address(q.Question[0].Name, 60)}
+			out.AuthenticatedData = true
+			return out, model.RouteInfo{}, nil
+		}},
+	})
+	for _, tc := range []struct {
+		name, view           string
+		ad, do, bypass, want bool
+		source               string
+	}{
+		{"unsignaled miss", "lan", false, false, false, false, model.SourceUpstream},
+		{"AD cache hit", "lan", true, false, false, true, model.SourceCache},
+		{"unsignaled cache hit", "lan", false, false, false, false, model.SourceCache},
+		{"AD in other view", "guest", true, false, false, true, model.SourceUpstream},
+		{"DO miss", "lan", false, true, false, true, model.SourceUpstream},
+		{"DO cache hit", "lan", false, true, false, true, model.SourceCache},
+		{"DO in other view", "guest", false, true, false, true, model.SourceUpstream},
+		{"unsignaled cache bypass", "lan", false, false, true, false, model.SourceUpstream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := request("public.example.")
+			req.Listener, req.BypassCache = tc.view, tc.bypass
+			req.Msg.AuthenticatedData = tc.ad
+			if tc.do {
+				req.Msg.SetEdns0(1232, true)
+			}
+			out, ev := p.Handle(t.Context(), req)
+			if out.Rcode != dns.RcodeSuccess || out.AuthenticatedData != tc.want || ev.AD != tc.want || ev.Source != tc.source {
+				t.Fatalf("rcode=%s AD=%v event AD=%v source=%s, want NOERROR AD=%v source=%s",
+					dns.RcodeToString[out.Rcode], out.AuthenticatedData, ev.AD, ev.Source, tc.want, tc.source)
+			}
+		})
+	}
+}
+
 func TestPipelineValidationAndEDNS(t *testing.T) {
 	log, err := telemetry.NewQueryLog(model.TelemetryConfig{})
 	if err != nil {
@@ -87,7 +132,7 @@ func TestPipelineValidationAndEDNS(t *testing.T) {
 		}
 		m := new(dns.Msg).SetReply(q).SetEdns0(4096, true)
 		m.Answer = []dns.RR{address(q.Question[0].Name, 60)}
-		m.Authoritative = true
+		m.Authoritative, m.AuthenticatedData = true, true
 		m.IsEdns0().Option = []dns.EDNS0{
 			&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.IPv4(192, 0, 2, 0)},
 			&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeOther},
@@ -132,7 +177,8 @@ func TestPipelineValidationAndEDNS(t *testing.T) {
 	if event.Source != model.SourceUpstream || event.Route == nil || event.Route.Resolver != "relay-resolver" ||
 		event.Client != "192.0.2.42" || event.View != "lan" || event.Transport != "udp" ||
 		event.Type != "A" || event.Rcode != "NOERROR" || event.Millis <= 0 || len(event.Answers) != 1 ||
-		event.Name != req.Msg.Question[0].Name || event.Listener != req.Listener {
+		event.Name != req.Msg.Question[0].Name || event.Listener != req.Listener ||
+		!event.DO || !event.CD || !event.AD || len(event.EDE) != 1 || event.EDE[0] != dns.ExtendedErrorCodeOther {
 		t.Fatalf("event: %+v", event)
 	}
 	before := len(log.Recent(0))
@@ -148,6 +194,34 @@ func TestPipelineValidationAndEDNS(t *testing.T) {
 	if out, event := p.Handle(t.Context(), request("public.example.")); out != nil ||
 		event.Source != model.SourceRefused || event.Rcode != "DROP" || log.Recent(1)[0].View != "guest" {
 		t.Fatalf("drop: %v %+v", out, event)
+	}
+}
+
+func TestPipelineRequestsDNSSECValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cd   bool
+		ad   bool
+	}{
+		{name: "plain query"},
+		{name: "checking disabled", cd: true, ad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewPipeline(Components{
+				Classifier: view(model.ViewConfig{Name: "lan"}),
+				Upstream: upstreamFake{resolve: func(_ context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
+					if q.AuthenticatedData != !tc.cd || q.CheckingDisabled != tc.cd || q.IsEdns0().Do() {
+						t.Errorf("unexpected upstream flags: %v", q)
+					}
+					return new(dns.Msg).SetReply(q), model.RouteInfo{}, nil
+				}},
+			})
+			req := request("public.example.")
+			req.Msg.CheckingDisabled, req.Msg.AuthenticatedData = tc.cd, tc.ad
+			if out, event := p.Handle(t.Context(), req); out.Rcode != dns.RcodeSuccess || event.Source != model.SourceUpstream {
+				t.Fatalf("expected upstream reply, got %v %+v", out, event)
+			}
+		})
 	}
 }
 
@@ -246,7 +320,9 @@ func TestCNAMEChaseAndCloaking(t *testing.T) {
 		}},
 	}
 	p := NewPipeline(config)
-	out, event := p.Handle(t.Context(), request("public.example."))
+	public := request("public.example.")
+	public.Msg.AuthenticatedData = true
+	out, event := p.Handle(t.Context(), public)
 	if out.Rcode != dns.RcodeNameError || len(out.Answer) != 0 || out.AuthenticatedData ||
 		event.Source != model.SourceBlocked || event.Rule != "tracker" || event.List != "custom" || event.Route == nil {
 		t.Fatalf("cloaking: %v %+v", out, event)
@@ -257,11 +333,13 @@ func TestCNAMEChaseAndCloaking(t *testing.T) {
 		t.Fatalf("authoritative chase: %v %+v, %d upstream calls", out, event, calls.Load())
 	}
 	exceptions.Store(true)
-	out, event = p.Handle(t.Context(), request("public.example."))
+	out, event = p.Handle(t.Context(), public)
 	if out.Rcode != dns.RcodeSuccess || !out.AuthenticatedData || event.Source != model.SourceCache {
 		t.Fatalf("explicit allow: %v %+v", out, event)
 	}
-	out, event = p.Handle(t.Context(), request("rewrite.example."))
+	rewrite := request("rewrite.example.")
+	rewrite.Msg.AuthenticatedData = true
+	out, event = p.Handle(t.Context(), rewrite)
 	if out.Rcode != dns.RcodeSuccess || out.Authoritative || out.AuthenticatedData ||
 		len(out.Answer) != 3 || event.Source != model.SourceRewrite || event.Rule != "alias" {
 		t.Fatalf("rewritten chase: %v %+v", out, event)
@@ -270,7 +348,7 @@ func TestCNAMEChaseAndCloaking(t *testing.T) {
 	config.Classifier = view(model.ViewConfig{Name: "guest", NoBlocking: true})
 	p.SetComponents(config)
 	out, event = p.Handle(t.Context(), request("public.example."))
-	if out.Rcode != dns.RcodeSuccess || event.Source != model.SourceCache || calls.Load() != 1 {
+	if out.Rcode != dns.RcodeSuccess || event.Source != model.SourceUpstream || calls.Load() != 2 {
 		t.Fatalf("NoBlocking: %v %+v, %d upstream calls", out, event, calls.Load())
 	}
 	out, event = p.Handle(t.Context(), request("loop.example."))
@@ -280,7 +358,7 @@ func TestCNAMEChaseAndCloaking(t *testing.T) {
 	config.Classifier = view(model.ViewConfig{Name: "guest", NoUpstream: true})
 	p.SetComponents(config)
 	out, event = p.Handle(t.Context(), request("public.example."))
-	if out.Rcode != dns.RcodeRefused || event.Source != model.SourceRefused || calls.Load() != 2 {
+	if out.Rcode != dns.RcodeRefused || event.Source != model.SourceRefused || calls.Load() != 3 {
 		t.Fatalf("NoUpstream: %v %+v, %d upstream calls", out, event, calls.Load())
 	}
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"blind-compass/internal/model"
+	"blind-compass/internal/upstream/upstreamtest"
 	"blind-compass/internal/vault"
 )
 
@@ -47,6 +49,60 @@ func TestUpstreamLatencyDefaultAndSavedLimit(t *testing.T) {
 	saved, _, err := s.Load(t.Context())
 	if err != nil || saved.Upstream.MaxRTTMillis != 120 {
 		t.Fatalf("saved 120 ms limit was not preserved: %v", err)
+	}
+}
+
+// A configuration stored before there were backup routes has no limit for them.
+func TestUpstreamBackupLimitDefault(t *testing.T) {
+	s, _, _ := testStore(t)
+	for _, tc := range []struct{ limit, want int }{{90, 600}, {900, 900}} {
+		cfg, _, err := s.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Upstream.MaxRTTMillis, cfg.Upstream.BackupMaxRTTMillis = tc.limit, 0
+		if _, err := s.Apply(t.Context(), cfg, model.ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		saved, _, err := s.Load(t.Context())
+		if err != nil || saved.Upstream.BackupMaxRTTMillis != tc.want {
+			t.Fatalf("max_rtt_ms %d: backup limit %d, want %d (%v)", tc.limit, saved.Upstream.BackupMaxRTTMillis, tc.want, err)
+		}
+	}
+}
+
+func TestApplyRejectsInvalidUpstreamHops(t *testing.T) {
+	relay := upstreamtest.RelayStamp("192.0.2.1:443")
+	resolver := upstreamtest.DoHStamp("192.0.2.2:443", "resolver.example", "/dns-query")
+	for _, tc := range []struct {
+		name, stamp, operator, field string
+		relay                        bool
+	}{
+		{"malformed resolver", "sdns://!", "resolver", "stamp", false},
+		{"malformed relay", "sdns://!", "relay", "stamp", true},
+		{"relay in resolver list", relay, "relay", "stamp", false},
+		{"resolver in relay list", resolver, "resolver", "stamp", true},
+		{"unknown resolver operator", resolver, " UnKnOwN ", "operator", false},
+		{"unknown relay operator", relay, " UnKnOwN ", "operator", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := testStore(t)
+			cfg, rev, err := s.Load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hops := []model.HopStamp{{Name: "custom", Stamp: tc.stamp, Operator: tc.operator}}
+			path := "upstream.resolvers"
+			if tc.relay {
+				cfg.Upstream.Relays, path = hops, "upstream.relays"
+			} else {
+				cfg.Upstream.Resolvers = hops
+			}
+			res, err := s.Apply(t.Context(), cfg, model.ApplyOptions{})
+			if err == nil || !strings.Contains(err.Error(), path+"[0]."+tc.field) || res.Revision != rev || res.Changed {
+				t.Fatalf("Apply = %+v, %v, want field error and unchanged revision %d", res, err, rev)
+			}
+		})
 	}
 }
 
@@ -267,8 +323,13 @@ func testConfig() *model.Config {
 		Addresses: []string{"10.64.0.2/32"}, AllowedIPs: []string{"0.0.0.0/0", "::/0"},
 	}}
 	c.VPN.Mullvad = &model.MullvadConfig{PrivateKey: model.Secret(wgTestKey(5)), Addresses: []string{"10.64.0.3/32"}}
-	c.Upstream.Relays = []model.HopStamp{{Name: "relay-two", Stamp: "sdns://relay", Operator: "relay-op"}, {Name: "relay-one", Stamp: "sdns://relay2", Operator: "relay-op2"}}
-	c.Upstream.Resolvers = []model.HopStamp{{Name: "resolver", Stamp: "sdns://resolver", Operator: "resolver-op"}}
+	c.Upstream.Relays = []model.HopStamp{
+		{Name: "relay-two", Stamp: upstreamtest.RelayStamp("192.0.2.2:443"), Operator: "relay-op"},
+		{Name: "relay-one", Stamp: upstreamtest.RelayStamp("192.0.2.1:443"), Operator: "relay-op2"},
+	}
+	c.Upstream.Resolvers = []model.HopStamp{
+		{Name: "resolver", Stamp: upstreamtest.DNSCryptStamp("192.0.2.3:443", make([]byte, 32), "2.dnscrypt-cert.resolver.example"), Operator: "resolver-op"},
+	}
 	c.TLS.KeyPEM = "private-tls-key-fixture-0987654321"
 	c.TLS.ACME = &model.ACMEConfig{Provider: "cloudflare", Credentials: map[string]model.Secret{
 		"Z": "private-acme-token-Z-0987654321", "A": "private-acme-token-A-0987654321",
@@ -750,6 +811,65 @@ func TestODoHRequiresDNSCrypt(t *testing.T) {
 	}
 }
 
+func TestODoHShareYAMLRoundTrip(t *testing.T) {
+	s, _, _ := testStore(t)
+	for _, tc := range []struct {
+		yaml string
+		want int
+	}{
+		{"", 50},
+		{"  odoh_share: 0\n", 0},
+		{"  odoh_share: 50\n", 50},
+		{"  odoh_share: 100\n", 100},
+	} {
+		cfg, err := ParseYAML([]byte("upstream:\n  protocols: [dnscrypt, odoh]\n" + tc.yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(t.Context(), cfg, model.ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		saved, _, err := s.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported, err := ExportYAML(saved, Redacted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip, err := ParseYAML(exported)
+		if err != nil || roundTrip.Upstream.ODoHShare == nil || *roundTrip.Upstream.ODoHShare != tc.want {
+			t.Fatalf("odoh_share %d was not preserved: %v", tc.want, err)
+		}
+	}
+}
+
+func TestUpstreamMinimumPoolSizeOnApplyAndLoad(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	cfg := DefaultConfig()
+	cfg.Upstream.PoolSize = 1
+	if _, err := s.Apply(ctx, cfg, model.ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "upstream.pool_size") {
+		t.Fatalf("applying a one-route pool = %v", err)
+	}
+
+	// Simulate settings written by an older daemon, before the new validation.
+	raw, err := json.Marshal(cfg.Upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE settings SET value = ? WHERE key = 'upstream'", raw); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Load(ctx)
+	if err != nil || got.Upstream.PoolSize != 2 {
+		t.Fatalf("legacy pool size was not clamped: %+v, %v", got, err)
+	}
+	if err := Validate(got); err != nil {
+		t.Fatalf("clamped configuration is invalid: %v", err)
+	}
+}
+
 func TestConfigResourceLimits(t *testing.T) {
 	for _, tc := range []struct {
 		path string
@@ -766,6 +886,8 @@ func TestConfigResourceLimits(t *testing.T) {
 		{"vpn.max_interval", func(c *model.Config) { c.VPN.MaxInterval = model.Duration(365 * 24 * time.Hour) }},
 		{"vpn.drain_grace", func(c *model.Config) { c.VPN.DrainGrace = model.Duration(24 * time.Hour) }},
 		{"upstream.pool_size", func(c *model.Config) { c.Upstream.PoolSize = 1 << 30 }},
+		{"upstream.odoh_share", func(c *model.Config) { c.Upstream.ODoHShare = new(-1) }},
+		{"upstream.odoh_share", func(c *model.Config) { c.Upstream.ODoHShare = new(101) }},
 		{"upstream.pool_size", func(c *model.Config) { c.Upstream.PoolSize, c.Upstream.Protocols = 1, []string{"dnscrypt", "odoh"} }},
 		{"without a fixed suffix", func(c *model.Config) {
 			for i := range 1001 {
@@ -773,6 +895,8 @@ func TestConfigResourceLimits(t *testing.T) {
 			}
 		}},
 		{"upstream.max_rtt_ms", func(c *model.Config) { c.Upstream.MaxRTTMillis = 1 << 30 }},
+		{"upstream.backup_max_rtt_ms", func(c *model.Config) { c.Upstream.BackupMaxRTTMillis = c.Upstream.MaxRTTMillis - 1 }},
+		{"upstream.backup_max_rtt_ms", func(c *model.Config) { c.Upstream.BackupMaxRTTMillis = 30_001 }},
 		{"upstream.retry_after", func(c *model.Config) { c.Upstream.RetryAfter = model.Duration(24 * time.Hour) }},
 	} {
 		cfg := DefaultConfig()

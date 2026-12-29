@@ -26,6 +26,7 @@ type verifier struct {
 	reject    func(model.TunnelInfo) error
 	verified  []model.TunnelInfo
 	forgotten []string
+	reports   map[string]model.RouteReport
 }
 
 func (v *verifier) VerifyTunnel(_ context.Context, d model.TunnelDialer) error {
@@ -40,7 +41,12 @@ func (v *verifier) VerifyTunnel(_ context.Context, d model.TunnelDialer) error {
 	return nil
 }
 
-func (v *verifier) RouteReport(string) (model.RouteReport, bool) { return model.RouteReport{}, false }
+func (v *verifier) RouteReport(id string) (model.RouteReport, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	r, ok := v.reports[id]
+	return r, ok
+}
 
 func (v *verifier) ForgetTunnel(id string) {
 	v.mu.Lock()
@@ -348,12 +354,22 @@ func TestDrainGrace(t *testing.T) {
 	if err := p.RotateNow(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The draining tunnel can still be leased by name.
+	pinned, err := p.AcquireTunnel(context.Background(), old)
+	if err != nil || pinned.Info().ID != old {
+		t.Fatal(pinned, err)
+	}
+	mustEcho(t, pinned, "udp").Close()
+	pinned.Release()
 	// Both the open conn and new dials work while draining.
 	if err := roundTrip(long); err != nil {
 		t.Fatal(err)
 	}
 	mustEcho(t, held, "udp").Close()
 	eventually(t, "drain expiry", func() bool { return v.forgot(old) })
+	if _, err := p.AcquireTunnel(context.Background(), old); !errors.Is(err, model.ErrNoEgress) {
+		t.Error("leased a closed tunnel:", err)
+	}
 	if _, err := dialEcho(held, "tcp"); !errors.Is(err, errTunnelClosed) {
 		t.Errorf("dial after grace: %v", err)
 	}
@@ -407,6 +423,43 @@ func TestFailedVerificationKeepsActive(t *testing.T) {
 	l := acquire(t, p)
 	defer l.Release()
 	mustEcho(t, l, "tcp").Close()
+}
+
+// A tunnel that still answers from backup routes is rotated out, but stays in
+// use until a replacement verifies; one that does not verify is turned away.
+func TestBackupOnlyTunnelIsReplacedMakeBeforeBreak(t *testing.T) {
+	v := &verifier{}
+	p := newPool(t, v, nil)
+	var refused atomic.Int64
+	v.setReject(func(i model.TunnelInfo) error {
+		if i.Name == "b" {
+			refused.Add(1)
+			return errors.New("no primary route")
+		}
+		return nil
+	})
+	start(t, p, cfg(echoPeer(t).Profile("a"), echoPeer(t).Profile("b")))
+	before := waitActive(t, p, 1)[0]
+	v.mu.Lock()
+	v.reports = map[string]model.RouteReport{before.ID: {Fault: model.FaultInsufficientDisjointRoutes, BackupOnly: true}}
+	v.mu.Unlock()
+
+	p.ReportFailure(before.ID)
+	eventually(t, "replacements to be tried", func() bool { return refused.Load() >= 3 })
+	now := active(p)
+	if len(now) != 1 || now[0].ID != before.ID || now[0].Fault == nil || now[0].Fault.Code != model.FaultBackupOnly ||
+		now[0].Fault.Detail != "serving from backup route only" {
+		t.Fatalf("active = %+v", now)
+	}
+	l := acquire(t, p)
+	mustEcho(t, l, "tcp").Close()
+	l.Release()
+
+	v.setReject(nil)
+	eventually(t, "the replacement", func() bool {
+		a := active(p)
+		return len(a) == 1 && a[0].ID != before.ID
+	})
 }
 
 func TestSingleEndpointIsNotRebuilt(t *testing.T) {
@@ -572,6 +625,21 @@ func TestScatter(t *testing.T) {
 			t.Errorf("%s got only %d of 400", id, n)
 		}
 	}
+	selected := tunnels[1].ID
+	for range 10 {
+		l, err := p.AcquireWhere(t.Context(), func(info model.TunnelInfo) bool { return info.ID == selected })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Info().ID != selected {
+			t.Fatalf("leased excluded tunnel %s", l.Info().ID)
+		}
+		l.Release()
+	}
+	if _, err := p.AcquireWhere(t.Context(), func(model.TunnelInfo) bool { return false }); !errors.Is(err, model.ErrNoRoute) {
+		t.Fatalf("no usable tunnel: %v", err)
+	}
+
 	if err := p.RotateNow(context.Background()); err != nil {
 		t.Fatal(err)
 	}

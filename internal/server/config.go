@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"blind-compass/internal/catalog"
+	"blind-compass/internal/dns/dnssec"
 	"blind-compass/internal/model"
 	"blind-compass/internal/store"
 )
@@ -29,6 +30,7 @@ var sections = map[string]func(*model.Config) any{
 	"vpn":               func(c *model.Config) any { return &c.VPN },
 	"upstream":          func(c *model.Config) any { return &c.Upstream },
 	"cache":             func(c *model.Config) any { return &c.Cache },
+	"dnssec":            func(c *model.Config) any { return &c.DNSSEC },
 	"archive":           func(c *model.Config) any { return &c.Archive },
 	"assistant":         func(c *model.Config) any { return &c.Assistant },
 	"telemetry":         func(c *model.Config) any { return &c.Telemetry },
@@ -36,9 +38,12 @@ var sections = map[string]func(*model.Config) any{
 	"ha":                func(c *model.Config) any { return &c.HA },
 }
 
+const dnssecAdminRequired = "changing DNSSEC settings needs admin scope"
+
 type configReply struct {
-	Revision int64         `json:"revision"`
-	Config   *model.Config `json:"config"`
+	Revision           int64         `json:"revision"`
+	Config             *model.Config `json:"config"`
+	DNSSECTrustAnchors []string      `json:"dnssec_trust_anchors"`
 }
 
 func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +55,13 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag(rev))
 	redacted := cfg.Redacted()
 	redacted.ReverseResolvers = list(redacted.ReverseResolvers)
-	ok(w, configReply{rev, redacted})
+	anchors := cfg.DNSSEC.TrustAnchors
+	if len(anchors) == 0 {
+		for _, ds := range dnssec.DefaultTrustAnchors() {
+			anchors = append(anchors, ds.String())
+		}
+	}
+	ok(w, configReply{Revision: rev, Config: redacted, DNSSECTrustAnchors: anchors})
 }
 
 func (s *Server) handleReverseResolverConfig(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +123,10 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, next *model.Conf
 		res, err = s.ctl.Store().Apply(r.Context(), next, model.ApplyOptions{ExpectedRevision: rev, DryRun: true})
 		if err != nil {
 			s.storeError(w, err)
+			return
+		}
+		if slices.Contains(res.Changes, "dnssec: updated") {
+			fail(w, http.StatusForbidden, dnssecAdminRequired)
 			return
 		}
 		if (!wasPersisting && next.Telemetry.PersistQueries) || slices.ContainsFunc(res.Changes, func(change string) bool {

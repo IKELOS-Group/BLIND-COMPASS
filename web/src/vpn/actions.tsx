@@ -1,14 +1,18 @@
 import { useState } from 'preact/hooks'
 import { call } from '../api'
-import { retryLine, type Attempt } from '../logic/trace'
+import { DnssecDetail } from '../dnssec'
+import type { DNSSECOutcome } from '../logic/dnssec'
+import { chainLines, retryLine, retrySteps, type Attempt, type Chain, type Retry } from '../logic/trace'
 import type { EgressStatus } from '../logic/types'
 import { usePair } from '../pair'
-import { Dialog, ErrorNote, Field, Select, Text, useAction, useNodeFeed } from '../ui'
+import { Check, Dialog, ErrorNote, Field, Select, Text, useAction, useNodeFeed } from '../ui'
 
-interface Trace {
+interface Trace extends DNSSECOutcome {
   name: string; type: string; rcode?: string; answer: string[]; total_ms: number; error?: string
   hops: { kind: string; name: string; operator: string; ms: number; estimated: boolean }[]
   attempts: Attempt[]
+  retry?: Retry
+  chain?: Chain
 }
 
 const hopName: Record<string, string> = { vpn: 'VPN exit', relay: 'Relay', resolver: 'Resolver' }
@@ -17,6 +21,8 @@ function TraceDialog({ onClose }: { onClose: () => void }) {
   const { node, peerUnavailable } = usePair()
   const [name, setName] = useState('example.com')
   const [type, setType] = useState('A')
+  const [dnssecOK, setDnssecOK] = useState(false)
+  const [cd, setCD] = useState(false)
   const [t, setTrace] = useState<Trace>()
   const a = useAction()
   return (
@@ -27,7 +33,7 @@ function TraceDialog({ onClose }: { onClose: () => void }) {
           e.preventDefault()
           if (peerUnavailable) return
           setTrace(undefined)
-          void a.run(async () => setTrace(await call<Trace>('POST', '/trace', { body: { name, type }, node })))
+          void a.run(async () => setTrace(await call<Trace>('POST', '/trace', { body: { name, type, do: dnssecOK, cd }, node })))
         }}
       >
         <div class="min-w-48 flex-1">
@@ -37,18 +43,44 @@ function TraceDialog({ onClose }: { onClose: () => void }) {
         </div>
         <div class="w-24">
           <Field label="Type">
-            <Select value={type} options={['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'HTTPS']} onChange={setType} />
+            <Select value={type} options={['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'HTTPS', 'DS', 'DNSKEY', 'RRSIG']} onChange={setType} />
           </Field>
         </div>
         <button class="btn btn-primary" disabled={a.busy || peerUnavailable}>
           {a.busy ? 'Tracing…' : 'Trace'}
         </button>
+        <details class="basis-full">
+          <summary class="touch text-muted cursor-pointer text-xs">Advanced</summary>
+          <div class="flex flex-wrap gap-x-4">
+            <Check label="Request DNSSEC records (DO)" value={dnssecOK} onChange={setDnssecOK} />
+            <Check label="Disable checking (CD)" value={cd} onChange={setCD} />
+          </div>
+        </details>
       </form>
       {peerUnavailable && <p class="text-warn">Peer is unreachable.</p>}
       <p class="text-muted mt-2 text-xs">One real lookup that skips the filter and the cache and is not logged. Local names are refused.</p>
       <ErrorNote error={a.error} />
       <div role="status">
         {t && t.error && <p class="text-bad mt-3">The lookup failed: {t.error}</p>}
+        {t && (
+          <div class="mt-3">
+            <DnssecDetail outcome={t} />
+          </div>
+        )}
+        {t?.chain && (
+          <ul class="mt-2 font-mono text-xs break-all">
+            {chainLines(t.chain).map((line) => (
+              <li>{line}</li>
+            ))}
+          </ul>
+        )}
+        {t?.retry && (
+          <ol class="text-muted mt-2 text-xs break-words">
+            {retrySteps(t.retry, t.verdict).map((step) => (
+              <li>{step}</li>
+            ))}
+          </ol>
+        )}
         {t && !t.error && (
           <>
             <p class="mt-3">
@@ -69,8 +101,13 @@ function TraceDialog({ onClose }: { onClose: () => void }) {
               ))}
             </ol>
             <pre class="bg-bg mt-3 rounded-md p-2 font-mono text-xs break-all whitespace-pre-wrap">{t.answer.join('\n') || '(no records)'}</pre>
-            {t.attempts.length > 1 && <p class="text-muted mt-2 text-xs">{retryLine(t.attempts)}</p>}
           </>
+        )}
+        {t && (t.attempts?.length ?? 0) > 1 && (
+          <section class="mt-3" aria-label="Retried on a different route">
+            <h3>Retried on a different route</h3>
+            <p class="text-muted text-xs">{retryLine(t.attempts)}</p>
+          </section>
         )}
       </div>
     </Dialog>

@@ -86,6 +86,7 @@ type Config struct {
 	VPN         VPNConfig         `yaml:"vpn" json:"vpn"`
 	Upstream    UpstreamConfig    `yaml:"upstream" json:"upstream"`
 	Cache       CacheConfig       `yaml:"cache" json:"cache"`
+	DNSSEC      DNSSECConfig      `yaml:"dnssec" json:"dnssec"`
 	Telemetry   TelemetryConfig   `yaml:"telemetry" json:"telemetry"`
 	Archive     ArchiveConfig     `yaml:"archive" json:"archive"`
 	Assistant   AssistantConfig   `yaml:"assistant" json:"assistant"`
@@ -260,18 +261,38 @@ const (
 // DefaultMaxRTTMillis bounds the median round trip through the entire DNS route.
 const DefaultMaxRTTMillis = 90
 
+// DefaultBackupMaxRTTMillis is the same bound for a backup route, which only
+// retries and stands in, so it need not be fast.
+const DefaultBackupMaxRTTMillis = 600
+
+// DefaultODoHShare is the percentage of the route pool to try to fill with ODoH.
+const DefaultODoHShare = 50
+
 type UpstreamConfig struct {
-	Hops                         HopMode    `yaml:"hops,omitempty" json:"hops"`
-	Protocols                    []string   `yaml:"protocols,omitempty" json:"protocols"`     // "dnscrypt", "odoh"; 2-hop also "doh"
-	PoolSize                     int        `yaml:"pool_size,omitempty" json:"pool_size"`     // default 6 routes per tunnel
-	MaxRTTMillis                 int        `yaml:"max_rtt_ms,omitempty" json:"max_rtt_ms"`   // default 90 ms
-	RetryAfter                   Duration   `yaml:"retry_after,omitempty" json:"retry_after"` // default 1200ms
-	RequireDNSSEC                bool       `yaml:"require_dnssec,omitempty" json:"require_dnssec"`
+	Hops         HopMode  `yaml:"hops,omitempty" json:"hops"`
+	Protocols    []string `yaml:"protocols,omitempty" json:"protocols"`             // "dnscrypt", "odoh"; 2-hop also "doh"
+	ODoHShare    *int     `yaml:"odoh_share,omitempty" json:"odoh_share,omitempty"` // nil uses the default; zero disables ODoH
+	PoolSize     int      `yaml:"pool_size,omitempty" json:"pool_size"`             // default 6 routes per tunnel
+	MaxRTTMillis int      `yaml:"max_rtt_ms,omitempty" json:"max_rtt_ms"`           // default 90 ms
+	// BackupMaxRTTMillis is at least MaxRTTMillis; default 600 ms, or
+	// MaxRTTMillis where that is higher.
+	BackupMaxRTTMillis int      `yaml:"backup_max_rtt_ms,omitempty" json:"backup_max_rtt_ms"`
+	RetryAfter         Duration `yaml:"retry_after,omitempty" json:"retry_after"` // default 1200ms
+	// Deprecated: ignored, and kept only so that older configurations load.
+	// Admission now tests what dnssec.validate calls for.
+	RequireDNSSEC                bool       `yaml:"require_dnssec,omitempty" json:"require_dnssec,omitempty"`
 	RequireDistinctJurisdictions bool       `yaml:"require_distinct_jurisdictions,omitempty" json:"require_distinct_jurisdictions"`
 	ExcludeOperators             []string   `yaml:"exclude_operators,omitempty" json:"exclude_operators"`
 	Resolvers                    []HopStamp `yaml:"resolvers,omitempty" json:"resolvers"` // extra; non-empty with Exclusive replaces built-ins
 	Relays                       []HopStamp `yaml:"relays,omitempty" json:"relays"`
 	Exclusive                    bool       `yaml:"exclusive,omitempty" json:"exclusive"`
+}
+
+func (c UpstreamConfig) ODoHSharePercent() int {
+	if c.ODoHShare == nil {
+		return DefaultODoHShare
+	}
+	return *c.ODoHShare
 }
 
 // HopStamp is a resolver or relay given by its sdns:// stamp.
@@ -280,7 +301,7 @@ type HopStamp struct {
 	Stamp        string `yaml:"stamp" json:"stamp"`
 	Operator     string `yaml:"operator" json:"operator"` // required: unknown operators are never paired
 	Jurisdiction string `yaml:"jurisdiction,omitempty" json:"jurisdiction"`
-	ASN          int    `yaml:"asn,omitempty" json:"asn"`
+	ASN          int    `yaml:"asn,omitempty" json:"asn"` // Deprecated: retained for config compatibility, ignored.
 }
 
 type CacheConfig struct {

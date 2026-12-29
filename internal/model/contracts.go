@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/miekg/dns"
@@ -28,14 +29,15 @@ type TunnelDialer interface {
 }
 
 type TunnelInfo struct {
-	ID           string `json:"id"`   // unique per tunnel instance, not per profile
-	Name         string `json:"name"` // profile name or Mullvad hostname
-	Operator     string `json:"operator"`
-	Jurisdiction string `json:"jurisdiction"`
-	City         string `json:"city"`
-	Country      string `json:"country"`
-	MTU          int    `json:"mtu"`
-	Direct       bool   `json:"direct"` // host network; only with --allow-direct-egress
+	ID           string     `json:"id"`   // unique per tunnel instance, not per profile
+	Name         string     `json:"name"` // profile name or Mullvad hostname
+	Operator     string     `json:"operator"`
+	Jurisdiction string     `json:"jurisdiction"`
+	City         string     `json:"city"`
+	Country      string     `json:"country"`
+	MTU          int        `json:"mtu"`
+	Direct       bool       `json:"direct"` // host network; only with --allow-direct-egress
+	EndpointAddr netip.Addr `json:"-"`      // WireGuard endpoint; the public exit IP can differ
 }
 
 // EgressLease pins a tunnel open until Release (idempotent). Draining tunnels
@@ -49,9 +51,18 @@ type Egress interface {
 	// Acquire returns the active tunnel (rotate) or picks one (scatter).
 	// It returns ErrNoEgress when nothing is verified; it never falls back.
 	Acquire(ctx context.Context) (EgressLease, error)
+	// AcquireTunnel pins the tunnel with this TunnelInfo.ID, which may be
+	// draining, and returns ErrNoEgress once it is gone.
+	AcquireTunnel(ctx context.Context, id string) (EgressLease, error)
 	Status() EgressStatus
 	// RotateNow does one make-before-break rotation synchronously.
 	RotateNow(ctx context.Context) error
+}
+
+// SelectiveEgress can lease a tunnel that meets a caller's routing requirements.
+type SelectiveEgress interface {
+	Egress
+	AcquireWhere(context.Context, func(TunnelInfo) bool) (EgressLease, error)
 }
 
 // TunnelVerifier (implemented by internal/upstream) proves a candidate tunnel
@@ -128,22 +139,28 @@ type RouteInfo struct {
 
 type RouteStatus struct {
 	RouteInfo
-	State       string    `json:"state"` // "active", "quarantined"
-	Reason      string    `json:"reason,omitempty"`
-	EWMAMillis  float64   `json:"ewma_ms"`
-	LossPercent float64   `json:"loss_percent"`
-	Queries     uint64    `json:"queries"`
-	Failures    uint64    `json:"failures"`
-	DNSSEC      bool      `json:"dnssec"`
-	LastProbe   time.Time `json:"last_probe"`
+	State          string    `json:"state"`            // "active", "quarantined", or "trusted" for an ODoH target key
+	Backup         bool      `json:"backup,omitempty"` // over max_rtt_ms: retries and last resort only
+	Reason         string    `json:"reason,omitempty"`
+	EWMAMillis     float64   `json:"ewma_ms"`
+	LossPercent    float64   `json:"loss_percent"`
+	Queries        uint64    `json:"queries"`
+	Failures       uint64    `json:"failures"`
+	DNSSEC         bool      `json:"dnssec"`
+	LastProbe      time.Time `json:"last_probe"`
+	KeyConfirmedAt time.Time `json:"key_confirmed_at,omitzero"`
+	KeyRefreshAt   time.Time `json:"key_refresh_at,omitzero"`
+	KeyExpiresAt   time.Time `json:"key_expires_at,omitzero"`
 }
 
 type UpstreamStatus struct {
 	Hops   HopMode       `json:"hops"`
 	Routes []RouteStatus `json:"routes"`
-	// Stranded holds, by tunnel ID, why a tunnel has no usable route: it is up,
-	// but no lookup can leave through it.
+	// Stranded holds, by tunnel ID, why a tunnel cannot serve upstream queries.
 	Stranded map[string]RouteReport `json:"stranded,omitempty"`
+	// BackupDisjoint marks, by tunnel ID, a serving tunnel whose only route
+	// with other operators to retry on is a backup.
+	BackupDisjoint map[string]bool `json:"backup_disjoint,omitempty"`
 }
 
 // ---- DNS pipeline (implemented by internal/dns/...) ----
@@ -274,10 +291,11 @@ type FilterEngine interface {
 }
 
 type QueryRequest struct {
-	Msg       *dns.Msg
-	Listener  string
-	Client    netip.Addr
-	Transport string // "udp", "tcp", "dot", "doh", "simulate"
+	Msg         *dns.Msg
+	Listener    string
+	Client      netip.Addr
+	Transport   string // "udp", "tcp", "dot", "doh", "simulate"
+	BypassCache bool
 }
 
 // QueryHandler is the whole pipeline. A nil response means drop silently.
@@ -286,7 +304,41 @@ type QueryHandler interface {
 	Handle(ctx context.Context, r QueryRequest) (*dns.Msg, QueryEvent)
 }
 
+// DNSSECOutcome describes the query flags and the DNSSEC metadata on its reply.
+type DNSSECOutcome struct {
+	DO bool `json:"do,omitempty"`
+	CD bool `json:"cd,omitempty"`
+	AD bool `json:"ad,omitempty"`
+	// Verdict is our own validation result, empty when nothing was validated.
+	Verdict string   `json:"verdict,omitempty"`
+	EDE     []uint16 `json:"ede,omitempty"`
+}
+
+// maxEDECodes bounds how many extended error codes one reply may carry, so a
+// resolver cannot inflate every answer it sends.
+const maxEDECodes = 4
+
+// EDECodes returns the distinct extended error info codes in wire order, up
+// to maxEDECodes.
+func EDECodes(msg *dns.Msg) []uint16 {
+	var codes []uint16
+	if opt := msg.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			ede, ok := option.(*dns.EDNS0_EDE)
+			if !ok || slices.Contains(codes, ede.InfoCode) {
+				continue
+			}
+			codes = append(codes, ede.InfoCode)
+			if len(codes) == maxEDECodes {
+				break
+			}
+		}
+	}
+	return codes
+}
+
 type QueryEvent struct {
+	DNSSECOutcome
 	ID         uint64    `json:"id"`
 	Time       time.Time `json:"time"`
 	Client     string    `json:"client"`

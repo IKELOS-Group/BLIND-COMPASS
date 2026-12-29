@@ -184,6 +184,10 @@ func TestArchiveSpoolRetriesInOrder(t *testing.T) {
 	})
 	a, cfg := testArchive(t, f)
 	a.limits.batchSize = 1
+	// Keep the first shipper from launching a background retry that races with
+	// stopping it; the replacement shipper replays spooled batches immediately.
+	a.limits.retryMin = time.Hour
+	a.limits.retryMax = time.Hour
 	a.Configure(cfg, model.HASecondary, "test-node")
 	record(a, 1)
 	first := f.next(t)
@@ -205,14 +209,11 @@ func TestArchiveSpoolRetriesInOrder(t *testing.T) {
 	}
 	// Start a fresh shipper from disk before the server returns.
 	a.Configure(model.ArchiveConfig{}, model.HASecondary, "test-node")
-	for len(f.requests) != 0 {
-		<-f.requests
-	}
 	up.Store(true)
 	a.Configure(cfg, model.HASecondary, "test-node")
 	retried, second := f.next(t), f.next(t)
 	if !slices.Equal(batchIDs(t, retried), []uint64{1}) || !slices.Equal(batchIDs(t, second), []uint64{2}) {
-		t.Fatal("spool did not drain in order")
+		t.Fatalf("spool did not drain in order: got %v then %v", batchIDs(t, retried), batchIDs(t, second))
 	}
 	if got := retried.params.Get("insert_deduplication_token"); got != first.params.Get("insert_deduplication_token") ||
 		!bytes.Equal(first.body, retried.body) || got == second.params.Get("insert_deduplication_token") {
@@ -311,14 +312,18 @@ func TestArchiveDDLAndRetention(t *testing.T) {
 			a.Configure(cfg, mode, "test-node")
 			record(a, 1)
 			if mode != model.HASecondary {
-				create, addColumn, alterTTL := f.next(t), f.next(t), f.next(t)
+				create, addColumn, addDNSSEC, alterTTL := f.next(t), f.next(t), f.next(t), f.next(t)
 				if !strings.HasPrefix(create.sql, "CREATE TABLE IF NOT EXISTS `test_db`.`lookups`") ||
 					!strings.Contains(create.sql, "client String,\n    client_name String DEFAULT '',") ||
 					!strings.Contains(create.sql, "TTL time + INTERVAL 90 DAY") || !strings.Contains(create.sql, "non_replicated_deduplication_window") ||
-					create.user != "writer" || addColumn.user != "writer" || alterTTL.user != "writer" ||
+					create.user != "writer" || addColumn.user != "writer" || addDNSSEC.user != "writer" || alterTTL.user != "writer" ||
 					addColumn.sql != "ALTER TABLE `test_db`.`lookups` ADD COLUMN IF NOT EXISTS client_name String DEFAULT '' AFTER client" ||
 					alterTTL.sql != "ALTER TABLE `test_db`.`lookups` MODIFY TTL time + INTERVAL 90 DAY" {
-					t.Fatalf("unexpected DDL: %s / %s / %s", create.sql, addColumn.sql, alterTTL.sql)
+					t.Fatalf("unexpected DDL: %s / %s / %s / %s", create.sql, addColumn.sql, addDNSSEC.sql, alterTTL.sql)
+				}
+				for _, column := range []string{"verdict LowCardinality(String) DEFAULT ''", "do Bool DEFAULT false", "cd Bool DEFAULT false", "ad Bool DEFAULT false", "ede Array(UInt16) DEFAULT []"} {
+					requireSQL(t, create, column)
+					requireSQL(t, addDNSSEC, "ADD COLUMN IF NOT EXISTS "+column)
 				}
 			}
 			batchIDs(t, f.next(t))
@@ -326,6 +331,7 @@ func TestArchiveDDLAndRetention(t *testing.T) {
 			a.Configure(cfg, mode, "test-node")
 			record(a, 2)
 			if mode != model.HASecondary {
+				_ = f.next(t)
 				_ = f.next(t)
 				_ = f.next(t)
 				if alter := f.next(t); alter.sql != "ALTER TABLE `test_db`.`lookups` MODIFY TTL time + INTERVAL 7 DAY" {
@@ -354,7 +360,7 @@ func TestArchiveShipsWhenClientNameDDLIsDenied(t *testing.T) {
 	a.limits.batchSize = 1
 	a.Configure(cfg, model.HAPrimary, "test-node")
 	a.Record(model.QueryEvent{ID: 1, Time: time.Now(), Client: "192.0.2.5", ClientName: " Laptop.LAN. "})
-	for _, prefix := range []string{"CREATE TABLE", "ALTER TABLE `test_db`.`lookups` ADD COLUMN", "ALTER TABLE `test_db`.`lookups` MODIFY TTL", "INSERT INTO"} {
+	for _, prefix := range []string{"CREATE TABLE", "ALTER TABLE `test_db`.`lookups` ADD COLUMN", "ALTER TABLE `test_db`.`lookups` ADD COLUMN", "ALTER TABLE `test_db`.`lookups` MODIFY TTL", "INSERT INTO"} {
 		if in := f.next(t); !strings.HasPrefix(in.sql, prefix) {
 			t.Fatalf("expected %q, got %s", prefix, in.sql)
 		} else if prefix == "INSERT INTO" && !bytes.Contains(in.body, []byte(`"client_name":"laptop.lan"`)) {
@@ -366,6 +372,27 @@ func TestArchiveShipsWhenClientNameDDLIsDenied(t *testing.T) {
 	if err != nil || !status.Reachable || !strings.Contains(status.LastError, "client_name column") || !strings.Contains(status.LastError, "403") {
 		t.Fatalf("expected reachable archive with migration warning: %+v %v", status, err)
 	}
+}
+
+func TestArchiveShipsDNSSECOutcome(t *testing.T) {
+	f := newFake(t, nil)
+	a, cfg := testArchive(t, f)
+	a.Configure(cfg, model.HASecondary, "test-node")
+	at := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	a.Record(model.QueryEvent{ID: 1, Time: at, Name: "example.test", Route: &model.RouteInfo{Resolver: "test-resolver"}, DNSSECOutcome: model.DNSSECOutcome{
+		Verdict: model.VerdictSecure, DO: true, AD: true,
+	}})
+	a.Record(model.QueryEvent{ID: 2, Time: at, Name: "example.test", Route: &model.RouteInfo{Resolver: "test-resolver"}, DNSSECOutcome: model.DNSSECOutcome{
+		Verdict: model.VerdictBogus, CD: true, EDE: []uint16{6, 65535},
+	}})
+	in := f.next(t)
+	batchIDs(t, in)
+	for _, field := range []string{`"verdict":"secure"`, `"do":true`, `"ad":true`, `"verdict":"bogus"`, `"cd":true`, `"ede":[6,65535]`} {
+		if !bytes.Contains(in.body, []byte(field)) {
+			t.Fatalf("insert missing %s: %s", field, in.body)
+		}
+	}
+	waitFor(t, func() bool { return a.sent.Load() == 2 })
 }
 
 func TestArchiveClientNameWireRoundTrip(t *testing.T) {

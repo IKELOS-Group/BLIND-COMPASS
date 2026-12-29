@@ -13,12 +13,22 @@ import (
 )
 
 func TestArchiveReadEndpoints(t *testing.T) {
-	var online atomic.Bool
+	var online, legacy atomic.Bool
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !online.Load() {
 			http.Error(w, "sensitive remote diagnostic", http.StatusServiceUnavailable)
 			return
 		}
+		query := r.URL.Query().Get("query")
+		if legacy.Load() && strings.Contains(query, "verdict") {
+			http.Error(w, "Code: 47. DB::Exception: Unknown expression identifier `verdict` (UNKNOWN_IDENTIFIER)", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("param_verdict") == "bogus" && r.URL.Query().Get("param_ede") == "6" {
+			fmt.Fprint(w, `{"data":[{"event_id":1,"verdict":"bogus","do":true,"cd":true,"ad":true,"ede":[6]}]}`)
+			return
+		}
+
 		if strings.Contains(r.URL.Query().Get("query"), " AS oldest") {
 			fmt.Fprint(w, `{"data":[{"rows":0,"oldest":null,"newest":null}]}`)
 		} else {
@@ -68,7 +78,7 @@ func TestArchiveReadEndpoints(t *testing.T) {
 				}
 			}
 		case "search":
-			if !strings.Contains(r.body, `"rows":[],"next":null`) {
+			if !strings.Contains(r.body, `"rows":[],"next":null`) || !strings.Contains(r.body, `"dnssec_available":true`) {
 				t.Fatal(r.body)
 			}
 		case "top", "new":
@@ -81,11 +91,26 @@ func TestArchiveReadEndpoints(t *testing.T) {
 			}
 		}
 	}
+	r := e.want(200, e.do("POST", "/api/v1/archive/search",
+		`{"filter":{"from":"2026-12-28T00:00:00Z","to":"2026-12-28T01:00:00Z","verdict":"bogus","ede":6}}`))
+	for _, field := range []string{`"verdict":"bogus"`, `"do":true`, `"cd":true`, `"ad":true`, `"ede":[6]`} {
+		if !strings.Contains(r.body, field) {
+			t.Fatalf("archive search response missing %s: %s", field, r.body)
+		}
+	}
+
 	e.want(400, e.do("POST", "/api/v1/archive/search", `{"limit":1001}`))
 	e.want(400, e.do("POST", "/api/v1/archive/search", `{"query":"SELECT 1"}`))
 	e.want(200, e.do("POST", "/api/v1/archive/new", `{"by":"name","since":"2026-12-27T00:00:00Z","limit":250}`))
 	e.want(400, e.do("POST", "/api/v1/archive/new", `{"by":"name","since":"2026-12-27T00:00:00Z","limit":1001}`))
 	e.want(400, e.do("POST", "/api/v1/archive/new", `{"by":"name","since":"2026-12-27T00:00:00Z","limit":-1}`))
+	legacy.Store(true)
+	for _, endpoint := range []string{"search", "overview"} {
+		r := e.want(200, e.do("POST", "/api/v1/archive/"+endpoint, `{}`))
+		if !strings.Contains(r.body, `"dnssec_available":false`) {
+			t.Fatalf("%s did not report missing columns: %s", endpoint, r.body)
+		}
+	}
 	backend.Close()
 	e.want(503, e.do("GET", "/api/v1/archive/status", nil))
 }

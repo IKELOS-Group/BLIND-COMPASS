@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +20,10 @@ import (
 
 const maxResponse = 32 << 20
 
-type missingColumnError struct{ status int }
+type missingColumnError struct {
+	status  int
+	columns []string
+}
 
 func (e missingColumnError) Error() string {
 	if e.status != 0 && e.status != http.StatusOK {
@@ -122,8 +126,8 @@ func (c *clickHouse) do(ctx context.Context, sql string, params url.Values, body
 	// ClickHouse's error text can echo lookup rows, parameters or credentials.
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		if isClientNameColumnBody(resp.Header.Get("X-ClickHouse-Exception-Code"), snippet) {
-			return nil, missingColumnError{status: resp.StatusCode}
+		if columns := missingColumns(resp.Header.Get("X-ClickHouse-Exception-Code"), snippet); len(columns) != 0 {
+			return nil, missingColumnError{status: resp.StatusCode, columns: columns}
 		}
 		return nil, fmt.Errorf("Lookup Archive returned HTTP %d", resp.StatusCode)
 	}
@@ -132,22 +136,49 @@ func (c *clickHouse) do(ctx context.Context, sql string, params url.Values, body
 		return nil, errors.New("cannot read Lookup Archive response")
 	}
 	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" || (!read && len(bytes.TrimSpace(data)) != 0) {
-		if isClientNameColumnBody(code, data) {
-			return nil, missingColumnError{status: resp.StatusCode}
+		if columns := missingColumns(code, data); len(columns) != 0 {
+			return nil, missingColumnError{status: resp.StatusCode, columns: columns}
 		}
 		return nil, errors.New("Lookup Archive failed to execute request")
 	}
 	return data, nil
 }
 
-func isClientNameColumnBody(code string, body []byte) bool {
-	if !bytes.Contains(body, []byte("client_name")) {
+func missingColumns(code string, body []byte) []string {
+	if code != "47" && !bytes.Contains(body, []byte("UNKNOWN_IDENTIFIER")) &&
+		!bytes.Contains(body, []byte("Missing columns")) && !bytes.Contains(body, []byte("Unknown expression")) {
+		return nil
+	}
+	// ClickHouse may echo the entire SQL after the missing identifiers.
+	message := string(body)
+	for _, marker := range []string{" while processing", " in scope", " (query:"} {
+		if i := strings.Index(strings.ToLower(message), marker); i >= 0 {
+			message = message[:i]
+		}
+	}
+	words := strings.FieldsFunc(message, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+	})
+	var columns []string
+	for _, name := range []string{"client_name", "verdict", "do", "cd", "ad", "ede"} {
+		if slices.Contains(words, name) {
+			columns = append(columns, name)
+		}
+	}
+	return columns
+}
+
+func isMissingColumnErr(err error, names ...string) bool {
+	var target missingColumnError
+	if !errors.As(err, &target) {
 		return false
 	}
-	return code == "47" ||
-		bytes.Contains(body, []byte("UNKNOWN_IDENTIFIER")) ||
-		bytes.Contains(body, []byte("Missing columns")) ||
-		bytes.Contains(body, []byte("Unknown expression"))
+	for _, name := range names {
+		if slices.Contains(target.columns, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // ClickHouse parses HTTP parameters in Escaped format after URL decoding.

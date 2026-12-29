@@ -88,6 +88,8 @@ func TestDiagnosticConnectionFaults(t *testing.T) {
 		{name: "device rejects profile", code: model.FaultConfig},
 		{name: "handshake timeout", code: model.FaultNoReply},
 		{name: "missing report", code: model.FaultNoRoutes},
+		{name: "unknown exit ASN", code: model.FaultVPNNetworkUnknown, report: &model.RouteReport{Fault: model.FaultVPNNetworkUnknown}},
+		{name: "overlapping exit network", code: model.FaultVPNNetworkOverlap, report: &model.RouteReport{Fault: model.FaultVPNNetworkOverlap}},
 		{name: "no eligible pairs", code: model.FaultFewOperators, report: &model.RouteReport{}},
 		{name: "exactly half slow", code: model.FaultSlowRoutes, report: &model.RouteReport{Eligible: 6, Tested: 4, Admitted: 2, TooSlow: 1, Lossy: 1, BestMillis: 11, LimitMillis: 10}},
 		{name: "mostly other rejections", code: model.FaultNoRoutes, report: &model.RouteReport{Eligible: 8, Tested: 3, TooSlow: 1, NoDNSSEC: 2}},
@@ -558,5 +560,22 @@ func TestServerTestStopsAndCleansUp(t *testing.T) {
 				return runtime.NumGoroutine() <= goroutines && countFDs() <= fds
 			})
 		})
+	}
+}
+
+func TestDirectEgressRequiresDisjointRouteReport(t *testing.T) {
+	v := diagVerifier{report: func(id string) (model.RouteReport, bool) {
+		if id != directID {
+			t.Errorf("reported tunnel %q", id)
+		}
+		return model.RouteReport{Admitted: 1, Fault: model.FaultInsufficientDisjointRoutes}, true
+	}}
+	p := newPool(t, v, func(o *Options) { o.Startup.AllowDirectEgress = true })
+	p.verifyDirect()
+	if p.Status().Healthy {
+		t.Fatal("direct egress with one route was marked healthy")
+	}
+	if _, err := p.Acquire(t.Context()); !errors.Is(err, model.ErrNoEgress) {
+		t.Fatalf("acquired direct egress without a serving pair: %v", err)
 	}
 }

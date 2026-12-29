@@ -56,14 +56,18 @@ type EventFunc func(Event)
 type FaultCode string
 
 const (
-	FaultKey          FaultCode = "key"           // our key cannot be opened or is malformed
-	FaultConfig       FaultCode = "config"        // the device rejected the profile
-	FaultNoReply      FaultCode = "no_reply"      // no handshake: wrong key, wrong address or a blocked port; WireGuard does not say which
-	FaultSlowRoutes   FaultCode = "slow_routes"   // most tested routes are over the latency limit
-	FaultFewOperators FaultCode = "few_operators" // the hop rules leave no relay and resolver pair to test
-	FaultNoRoutes     FaultCode = "no_routes"     // routes were tested and failed for other reasons
-	FaultStalled      FaultCode = "stalled"       // the tunnel stopped passing traffic
-	FaultRoutesLost   FaultCode = "routes_lost"   // routes worked and then all failed
+	FaultKey                        FaultCode = "key"           // our key cannot be opened or is malformed
+	FaultConfig                     FaultCode = "config"        // the device rejected the profile
+	FaultNoReply                    FaultCode = "no_reply"      // no handshake: wrong key, wrong address or a blocked port; WireGuard does not say which
+	FaultSlowRoutes                 FaultCode = "slow_routes"   // most tested routes are over the latency limit
+	FaultFewOperators               FaultCode = "few_operators" // the hop rules leave no relay and resolver pair to test
+	FaultVPNNetworkUnknown          FaultCode = "vpn_network_unknown"
+	FaultVPNNetworkOverlap          FaultCode = "vpn_network_overlap"
+	FaultInsufficientDisjointRoutes FaultCode = "insufficient_disjoint_routes" // no independent route pair is ready
+	FaultNoRoutes                   FaultCode = "no_routes"                    // routes were tested and failed for other reasons
+	FaultBackupOnly                 FaultCode = "backup_only"                  // no route within the latency limit works; backups answer
+	FaultStalled                    FaultCode = "stalled"                      // the tunnel stopped passing traffic
+	FaultRoutesLost                 FaultCode = "routes_lost"                  // routes worked and then all failed
 )
 
 // Fault says why a server could not be used.
@@ -77,15 +81,19 @@ type Fault struct {
 
 // RouteReport sums up route testing on one tunnel.
 type RouteReport struct {
-	Eligible    int     `json:"eligible"` // relay and resolver pairs the hop rules allow
-	Tested      int     `json:"tested"`   // Admitted plus the four below
-	Admitted    int     `json:"admitted"`
-	TooSlow     int     `json:"too_slow"`
-	Lossy       int     `json:"lossy"`
-	NoDNSSEC    int     `json:"no_dnssec"`
-	Failed      int     `json:"failed"`   // any other reason
-	BestMillis  float64 `json:"best_ms"`  // fastest pair that is admitted or only too slow, 0 if none
-	LimitMillis float64 `json:"limit_ms"` // max_rtt in force
+	Fault       FaultCode `json:"fault,omitempty"`
+	Eligible    int       `json:"eligible"` // relay and resolver pairs the hop rules allow
+	Tested      int       `json:"tested"`   // Admitted plus the four below
+	Admitted    int       `json:"admitted"`
+	TooSlow     int       `json:"too_slow"`
+	Lossy       int       `json:"lossy"`
+	NoDNSSEC    int       `json:"no_dnssec"`
+	Failed      int       `json:"failed"`   // any other reason
+	BestMillis  float64   `json:"best_ms"`  // fastest pair that is admitted or only too slow, 0 if none
+	LimitMillis float64   `json:"limit_ms"` // max_rtt in force
+	// BackupOnly reports a tunnel below the serving minimum that still answers
+	// lookups, from backup routes, while a replacement is sought.
+	BackupOnly bool `json:"backup_only,omitempty"`
 }
 
 // Server states. A server is in exactly one.
@@ -148,6 +156,8 @@ type ServerTest struct {
 // ---- Trace ----
 
 type TraceRequest struct {
+	DO   bool   `json:"do,omitempty"`
+	CD   bool   `json:"cd,omitempty"`
 	Name string `json:"name"` // default "example.com"
 	Type string `json:"type"` // default "A"
 }
@@ -155,6 +165,7 @@ type TraceRequest struct {
 // TraceResult describes one real lookup that skipped the filter and the cache
 // and is not in the query log.
 type TraceResult struct {
+	DNSSECOutcome
 	Name        string         `json:"name"`
 	Type        string         `json:"type"`
 	Rcode       string         `json:"rcode,omitempty"`
@@ -162,7 +173,28 @@ type TraceResult struct {
 	TotalMillis float64        `json:"total_ms"` // measured, including a first attempt that lost
 	Hops        []TraceHop     `json:"hops"`     // of the winning attempt, in order
 	Attempts    []TraceAttempt `json:"attempts"`
+	Retry       *TraceRetry    `json:"retry,omitempty"`
+	Chain       *TraceChain    `json:"chain,omitempty"`
 	Error       string         `json:"error,omitempty"`
+}
+
+type DNSSECTestResult struct {
+	Status   string          `json:"status"` // "ok", "bad", "incomplete", "could_not_run"
+	Summary  string          `json:"summary"`
+	Leaked   int             `json:"leaked"`
+	Attempts []DNSSECAttempt `json:"attempts"`
+}
+
+type DNSSECAttempt struct {
+	Name          string     `json:"name"`
+	ExpectedRcode string     `json:"expected_rcode"`
+	Rcode         string     `json:"rcode"`
+	AD            bool       `json:"ad"`
+	EDE           []uint16   `json:"ede,omitempty"`
+	Route         *RouteInfo `json:"route,omitempty"`
+	Error         string     `json:"error,omitempty"`
+	// Verdict is set when the outcome came from our own validation.
+	Verdict string `json:"verdict,omitempty"`
 }
 
 // TraceHop is one leg. Only the total can be measured, because no hop can see
@@ -173,6 +205,47 @@ type TraceHop struct {
 	Operator  string  `json:"operator"`
 	Millis    float64 `json:"ms"`
 	Estimated bool    `json:"estimated"`
+}
+
+// TraceChain accounts for a traced lookup's DNSSEC verdict.
+type TraceChain struct {
+	Links      []ChainLink      `json:"links"` // validated zones, root first
+	Signatures []ChainSignature `json:"signatures,omitempty"`
+	End        *ChainEnd        `json:"end,omitempty"` // nil when secure
+}
+
+// ChainLink is a validated zone and the key that signed its DNSKEY set.
+type ChainLink struct {
+	Zone      string `json:"zone"`
+	KeyTag    uint16 `json:"key_tag"`
+	Algorithm string `json:"algorithm"`
+}
+
+// ChainSignature is a verified signature over records of the answer.
+type ChainSignature struct {
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Signer    string `json:"signer"`
+	KeyTag    uint16 `json:"key_tag"`
+	Algorithm string `json:"algorithm"`
+}
+
+// ChainEnd is where an insecure or bogus verdict was reached, and why.
+type ChainEnd struct {
+	Zone   string `json:"zone"`
+	Step   string `json:"step"`
+	Reason string `json:"reason"`
+}
+
+// TraceRetry is the second route a traced lookup needed: why the first answer
+// was not taken, and what the other route gave.
+type TraceRetry struct {
+	First        RouteInfo  `json:"first"`
+	FirstVerdict string     `json:"first_verdict,omitempty"` // empty when there was nothing to validate
+	Reason       string     `json:"reason"`
+	Route        *RouteInfo `json:"route,omitempty"` // nil when no other route answered
+	Verdict      string     `json:"verdict,omitempty"`
+	Error        string     `json:"error,omitempty"`
 }
 
 type TraceAttempt struct {

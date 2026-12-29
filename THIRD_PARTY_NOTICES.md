@@ -40,6 +40,6 @@ The [personal-use license](LICENSE) applies to IKELOS materials. The following s
 
 ## Bootstrap data and external services
 
-Blind Compass includes signed [DNSCrypt directory snapshots](https://download.dnscrypt.info/resolvers-list/v3/) under `internal/upstream/bootstrap`, a [Mullvad server catalog snapshot](https://api.mullvad.net/app/v1/relays) under `internal/vpn/bootstrap` and local filtering data under `internal/catalog/data`. The blocklist catalog also identifies services whose lists may be downloaded at runtime. Names identify their respective operators. No affiliation or endorsement is implied.
+Blind Compass includes signed [DNSCrypt directory snapshots](https://download.dnscrypt.info/resolvers-list/v3/) under `internal/upstream/bootstrap`, a [Mullvad server catalog snapshot](https://api.mullvad.net/app/v1/relays) under `internal/vpn/bootstrap`, an embedded [iptoasn.com](https://iptoasn.com/data/ip2asn-combined.tsv.gz) combined IP-to-ASN table snapshot (`2026-12-23 (UTC)`, noted as public-domain data in `internal/netasn/snapshot.txt` and `internal/netasn/gen/main.go`; no separate licence text file is bundled) under `internal/netasn`, and local filtering data under `internal/catalog/data`. The blocklist catalog also identifies services whose lists may be downloaded at runtime. Names identify their respective operators. No affiliation or endorsement is implied.
 
 Review redistribution terms for each data source, embedded list, platform image and updated dependency before publishing a release. This inventory is not a clearance determination.

@@ -23,6 +23,8 @@ type Filter struct {
 	Types      []string  `json:"types"`
 	Rcodes     []string  `json:"rcodes"`
 	Sources    []string  `json:"sources"`
+	Verdict    string    `json:"verdict,omitempty"`
+	EDE        *uint16   `json:"ede,omitempty"`
 	Rule       string    `json:"rule"`
 	List       string    `json:"list"`
 	Protection string    `json:"protection"`

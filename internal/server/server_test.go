@@ -20,6 +20,7 @@ import (
 	"blind-compass/internal/model"
 	"blind-compass/internal/server"
 	"blind-compass/internal/server/servertest"
+	"blind-compass/internal/upstream/upstreamtest"
 )
 
 const (
@@ -352,6 +353,47 @@ func TestSecretsNeverEcho(t *testing.T) {
 	}
 }
 
+func TestUpstreamSettingsRoundTrip(t *testing.T) {
+	cfg := servertest.Demo()
+	cfg.Upstream.ODoHShare = nil
+	cfg.Upstream.Relays = []model.HopStamp{{Name: "legacy-relay", Stamp: upstreamtest.RelayStamp("192.0.2.1:443"), Operator: "custom", ASN: 64500}}
+	e := newEnv(t, cfg)
+	e.setup()
+	read := func() model.UpstreamConfig {
+		t.Helper()
+		var view struct{ Config model.Config }
+		r := e.want(200, e.do("GET", "/api/v1/config", nil))
+		if err := json.Unmarshal([]byte(r.body), &view); err != nil {
+			t.Fatal(err)
+		}
+		return view.Config.Upstream
+	}
+
+	got := read()
+	if got.ODoHShare == nil || *got.ODoHShare != 50 {
+		t.Fatalf("missing default ODoH share in config response: %+v", got)
+	}
+	for _, share := range []int{0, 100} {
+		got.ODoHShare, got.PoolSize = new(share), 2
+		e.want(200, e.do("PUT", "/api/v1/config/upstream", got, "If-Match", e.revision()))
+		got = read()
+		if got.ODoHShare == nil || *got.ODoHShare != share || got.PoolSize != 2 || len(got.Relays) != 1 || got.Relays[0].ASN != 64500 {
+			t.Fatalf("upstream settings did not round-trip for share %d: %+v", share, got)
+		}
+	}
+	for _, tc := range []struct{ patch, field string }{
+		{`{"odoh_share":-1}`, "upstream.odoh_share"},
+		{`{"odoh_share":101}`, "upstream.odoh_share"},
+		{`{"pool_size":1}`, "upstream.pool_size"},
+		{`{"pool_size":65}`, "upstream.pool_size"},
+	} {
+		r := e.want(422, e.do("PATCH", "/api/v1/config/upstream", tc.patch, "If-Match", e.revision()))
+		if !strings.Contains(r.body, `"path":"`+tc.field+`"`) {
+			t.Fatal(r.body)
+		}
+	}
+}
+
 func TestDirectEgressImmutable(t *testing.T) {
 	e := newEnv(t, servertest.Demo())
 	e.setup()
@@ -516,4 +558,35 @@ func TestApplyScopeProtectsCredentialAndPersistenceConfig(t *testing.T) {
 		e.want(403, call(apply, "POST", "apply?dry_run=1", changed, yaml...))
 		e.want(200, call(admin, "PATCH", tc.section+"?dry_run=1", tc.patch, section...))
 	}
+}
+
+func TestDNSSECConfigRequiresAdmin(t *testing.T) {
+	e := newEnv(t, servertest.Demo())
+	e.setup()
+	apply, admin := e.token("apply"), e.token("admin")
+	exported := e.want(200, e.do("GET", "/api/v1/config/export", nil)).body
+	yml := strings.Replace(exported, "dnssec:\n  validate: true", "dnssec:\n  validate: false", 1)
+	if yml == exported {
+		t.Fatal("fixture did not change exported DNSSEC settings")
+	}
+	for _, tc := range []struct {
+		method, path, mediaType, body string
+	}{
+		{"PUT", "dnssec", "application/json", `{"validate":false}`},
+		{"PATCH", "dnssec", "application/merge-patch+json", `{"negative_trust_anchors":["corp.example"]}`},
+		{"POST", "apply", "application/yaml", yml},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			resp := e.do(tc.method, "/api/v1/config/"+tc.path, tc.body,
+				"Authorization", "Bearer "+apply, "Content-Type", tc.mediaType, "If-Match", e.revision())
+			if resp.status != 403 || !strings.Contains(resp.body, "DNSSEC") {
+				t.Fatalf("status = %d, body = %s, want 403 explaining DNSSEC permissions", resp.status, resp.body)
+			}
+		})
+	}
+	rev := e.revision()
+	e.want(200, e.do("PATCH", "/api/v1/config/dnssec", `{"validate":true}`,
+		"Authorization", "Bearer "+apply, "If-Match", rev))
+	e.want(200, e.do("PUT", "/api/v1/config/dnssec", `{"validate":false}`,
+		"Authorization", "Bearer "+admin, "If-Match", rev))
 }

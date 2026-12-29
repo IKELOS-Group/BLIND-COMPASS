@@ -153,6 +153,36 @@ function Cache({ ed }: { ed: Editor<Config['cache']> }) {
   )
 }
 
+function DNSSEC() {
+  const { sharedReadOnly } = usePair()
+  const { ed, error } = useSection('dnssec')
+  const config = useData<{ dnssec_trust_anchors?: string[] }>('/config')
+  const enabled = ed?.draft.validate !== false
+  const anchors = ed?.draft.trust_anchors?.length ? ed.draft.trust_anchors : config.data?.dnssec_trust_anchors
+  return (
+    <Card title="DNSSEC">
+      {!ed ? <Loading error={error} /> : (
+        <>
+          <SharedReadOnly />
+          <fieldset class="min-w-0 space-y-2" disabled={sharedReadOnly}>
+            <Check label="Validate DNSSEC" value={enabled} onChange={(validate) => ed.set({ ...ed.draft, validate })} />
+            {!enabled && <Note tone="warn">With validation off, this resolver can accept DNS answers with missing or invalid signatures.</Note>}
+            <Field label="Negative trust anchors" hint="Names under these are not validated. Use this for a domain whose DNSSEC is broken and that you still need.">
+              <ListInput value={ed.draft.negative_trust_anchors ?? []} placeholder="broken.example" label="Negative trust anchors"
+                onChange={(negative_trust_anchors) => ed.set({ ...ed.draft, negative_trust_anchors })} />
+            </Field>
+            <h3>Trust anchors used for validation</h3>
+            {anchors ? <ul class="text-muted font-mono text-xs wrap-anywhere">{anchors.map((anchor) => <li key={anchor}>{anchor}</li>)}</ul>
+              : <Loading error={config.error} />}
+            <p class="text-muted text-xs">Older releases reject configurations with a DNSSEC section. Upgrade both nodes of an HA pair together.</p>
+            <SaveBar ed={ed} />
+          </fieldset>
+        </>
+      )}
+    </Card>
+  )
+}
+
 function Appearance() {
   const [theme, choose] = useTheme()
   return (
@@ -218,6 +248,7 @@ export function Storage() {
           </>
         ) : <Loading error={cache.error} />}
       </Card>
+      <DNSSEC />
       <Telemetry key={node} />
     </>
   )

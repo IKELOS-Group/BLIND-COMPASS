@@ -21,6 +21,7 @@ var (
 
 func BuildSupportReport(in Input) model.SupportReport {
 	diagnostics := Evaluate(in)
+	diagnostics.DNSSEC = nil // Probe routes may contain custom names.
 	version := in.Daemon.Version
 	if version != "dev" && !releaseVersion.MatchString(version) {
 		version = "unknown"
@@ -28,7 +29,7 @@ func BuildSupportReport(in Input) model.SupportReport {
 	report := model.SupportReport{
 		GeneratedAt: diagnostics.GeneratedAt, Product: model.FullProductName, Version: version,
 		Filename:    "blind-compass-support-" + diagnostics.GeneratedAt.Format("20060102T150405Z") + ".txt",
-		Included:    []string{"Appliance version and status", "Seven health checks", "Egress, routes and list counts", "Storage and backup schedule status", "Recent event codes and redacted addresses"},
+		Included:    []string{"Appliance version and status", "Health checks", "Egress, routes and list counts", "Storage and backup schedule status", "Recent event codes and redacted addresses"},
 		Redacted:    []string{"Tokens, passwords, hashes and cryptographic keys", "Query names, client hostnames, zones and custom rules", "Raw addresses, custom URLs, paths and free-form diagnostic text"},
 		Diagnostics: diagnostics,
 	}
@@ -45,7 +46,7 @@ func BuildSupportReport(in Input) model.SupportReport {
 			known(string(listener.Protocol), "dns", "dot", "doh"), maskedEndpoint(listener.Address), listener.Running)
 	}
 
-	b.WriteString("\n7 Health Checks\n")
+	fmt.Fprintf(&b, "\n%d Health Checks\n", len(diagnostics.Checks))
 	for _, check := range diagnostics.Checks {
 		fmt.Fprintf(&b, "%s [%s]: %s\n", check.Title, check.Status, check.Summary)
 		if check.Remediation != "" {
@@ -111,7 +112,7 @@ func writeEgressSummary(b *strings.Builder, in Input) {
 			ops += " -> " + operator(r.RelayOperator)
 		}
 		ops += " -> " + operator(r.ResolverOperator)
-		key := fmt.Sprintf("%s, %s, %s", ops, known(r.Protocol, "dnscrypt", "odoh", "doh"), known(r.State, "active", "quarantined"))
+		key := fmt.Sprintf("%s, %s, %s", ops, known(r.Protocol, "dnscrypt", "odoh", "doh"), known(r.State, "active", "quarantined", "trusted"))
 		counts[key]++
 	}
 	keys := make([]string, 0, len(counts))
@@ -156,6 +157,15 @@ func writeListSummary(b *strings.Builder, in Input) {
 	}
 }
 
+var separationEventText = map[string]string{
+	"network_unknown":                             "A relay or resolver address was not found in the built-in network table.",
+	"network_overlap":                             "The relay and resolver share a network.",
+	string(model.FaultVPNNetworkUnknown):          "The VPN endpoint address was not found in the built-in network table.",
+	string(model.FaultVPNNetworkOverlap):          "The VPN endpoint shares a network with another hop.",
+	string(model.FaultInsufficientDisjointRoutes): "The tunnel needs two routes, and no operator may appear in both of them in any role.",
+	"odoh_key_disagreement":                       "VPN exits returned different ODoH keys. New confirmations are paused for one hour.",
+}
+
 func writeEvents(b *strings.Builder, in Input) {
 	b.WriteString("\nSanitized Recent Diagnostic Events\n")
 	if len(in.Events) == 0 {
@@ -165,10 +175,13 @@ func writeEvents(b *strings.Builder, in Input) {
 		level := known(string(e.Level), "info", "warn", "error")
 		kind := known(e.Kind, "tunnel", "server", "route", "config", "lists", "daemon")
 		code := known(e.Code, "active", "rotated", "started", "applied", "failed", "refreshed", "reverse-resolver-skipped",
-			"test_ok", "test_failed", "admitted", "slow", "lossy", "no_dnssec", "lost",
+			"test_ok", "test_failed", "admitted", "slow", "lossy", "no_dnssec", "dnssec", "dnssec_material", "lost", "bogus_data", "network_unknown", "network_overlap", "odoh_key_disagreement",
 			string(model.FaultKey), string(model.FaultConfig), string(model.FaultNoReply), string(model.FaultSlowRoutes),
-			string(model.FaultFewOperators), string(model.FaultNoRoutes), string(model.FaultStalled), string(model.FaultRoutesLost))
+			string(model.FaultFewOperators), string(model.FaultVPNNetworkUnknown), string(model.FaultVPNNetworkOverlap), string(model.FaultInsufficientDisjointRoutes), string(model.FaultNoRoutes), string(model.FaultStalled), string(model.FaultRoutesLost))
 		fmt.Fprintf(b, "%s [%s] %s / %s (count %d)", e.Last.UTC().Format(time.RFC3339), level, kind, code, e.Count)
+		if explanation := separationEventText[code]; explanation != "" {
+			fmt.Fprintf(b, " %s", explanation)
+		}
 		if addresses := maskedAddresses(e.Subject, e.Message); len(addresses) > 0 {
 			fmt.Fprintf(b, ", addresses: %s", strings.Join(addresses, ", "))
 		}

@@ -1,11 +1,12 @@
 import { useState } from 'preact/hooks'
-import type { Server } from '../logic/types'
+import { separationFaults } from '../logic/diagnose'
+import type { Fault, Server } from '../logic/types'
 import { State, type Tone } from '../ui'
 
 export interface TestResult {
   name: string; ok: boolean; handshake_ms: number; total_ms: number
   routes?: { tested: number; admitted: number; best_ms: number }
-  fault?: { code: string; detail: string }
+  fault?: Pick<Fault, 'code' | 'detail'>
 }
 export type Tests = Record<string, TestResult | { error: string } | 'running'>
 
@@ -13,8 +14,9 @@ const tones: Record<string, Tone> = { exit: 'ok', connecting: 'busy', verifying:
 const faults: Record<string, string> = {
   key: 'the key cannot be used', config: 'settings rejected', no_reply: 'no handshake', slow_routes: 'routes too slow',
   few_operators: 'no route allowed', no_routes: 'no route passed', stalled: 'stopped passing traffic', routes_lost: 'routes stopped working',
+  backup_only: 'serving from backup route only',
 }
-const faultText = (f: { code: string; detail: string }) => faults[f.code] ?? f.detail
+const faultText = (f: Pick<Fault, 'code' | 'detail'>) => separationFaults[f.code] ?? faults[f.code] ?? f.detail
 
 function why(s: Server, tests: Tests): string {
   if (['exit', 'connecting', 'verifying', 'draining'].includes(s.state)) return 'In use: a second tunnel with the same key would break this one.'

@@ -37,15 +37,28 @@ const (
 	minUDPQuery  = 512
 	maxDNSPacket = 65535
 
-	// Relays drop a reply larger than the query, so relayed queries are padded
-	// to the largest answer we want back. Sizes follow dnscrypt-proxy.
+	// Relays drop, and resolvers truncate over UDP, a reply larger than the
+	// query, so queries are padded to the largest answer we want back: the
+	// advertised 1232 bytes over UDP (1328 once padded and sealed, 1344 being
+	// what still fits a 1420 byte tunnel behind a relay header over IPv6). Over
+	// a relayed stream they are padded to 4096, the most the protocol allows,
+	// which carries answers up to roughly 4 kB.
+	udpQuery        = 1344
 	relayedTCPQuery = 4096
-	certUDPQuery    = 1252 // with the relay header; fits any tunnel MTU
-	certTCPQuery    = 3200
-	anonHeaderLen   = 28
+	// ipUDPHeaders is what IPv6 and UDP take of the tunnel MTU.
+	ipUDPHeaders  = 48
+	certUDPQuery  = 1252 // with the relay header; fits any tunnel MTU
+	certTCPQuery  = 3200
+	anonHeaderLen = 28
 
 	classicOverhead = 8 + 32 + 12 + xsecretbox.TagSize
 	pqOverhead      = 8 + xwing.CiphertextSize + 12 + xsecretbox.TagSize
+)
+
+// Test-only overrides for query padding sizes; zero uses the defaults above.
+var (
+	testUDPQuery        int
+	testRelayedTCPQuery int
 )
 
 var (
@@ -345,15 +358,14 @@ type sealedQuery struct {
 
 // sealQuery uses a fresh ephemeral key (or KEM encapsulation) every time so a
 // resolver cannot link two queries.
-func sealQuery(c *cert, msg []byte, network string, relayed bool) (*sealedQuery, error) {
+func sealQuery(c *cert, msg []byte, network string, relayed bool, mtu int) (*sealedQuery, error) {
 	s := &sealedQuery{es: c.es}
 	rand.Read(s.nonce[:])
 	var nonce [24]byte
 	copy(nonce[:], s.nonce[:])
 
 	overhead := classicOverhead
-	// The KEM ciphertext already makes a post-quantum query large. Padding it
-	// further would push a relayed datagram past the tunnel MTU.
+	// The KEM ciphertext already makes a post-quantum query large.
 	minLen := minUDPQuery
 	if c.es == esXWing {
 		overhead, minLen = pqOverhead, 64
@@ -397,9 +409,25 @@ func sealQuery(c *cert, msg []byte, network string, relayed bool) (*sealedQuery,
 	}
 	s.packet = append(s.packet, s.nonce[:]...)
 	plain := pad(msg, minLen)
-	if relayed && network == "tcp" && len(plain) < relayedTCPQuery-overhead {
-		// Exactly the relay's limit, not rounded to a block.
-		plain = append(plain, make([]byte, relayedTCPQuery-overhead-len(plain))...)
+	size := 0
+	switch {
+	case network == "udp":
+		size = udpQuery
+		if testUDPQuery > 0 {
+			size = testUDPQuery
+		}
+		if mtu > 0 {
+			size = min(size, mtu-ipUDPHeaders-anonHeaderLen)
+		}
+	case relayed:
+		size = relayedTCPQuery
+		if testRelayedTCPQuery > 0 {
+			size = testRelayedTCPQuery
+		}
+	}
+	if len(plain) < size-overhead {
+		// Exactly that size, not rounded to a block.
+		plain = append(plain, make([]byte, size-overhead-len(plain))...)
 	}
 	if c.es == esXSalsa20 {
 		s.packet = secretbox.Seal(s.packet, plain, &nonce, &s.key)
@@ -448,8 +476,8 @@ func exchangeDNSCrypt(ctx context.Context, d model.TunnelDialer, p path, c *cert
 	if err != nil {
 		return nil, fmt.Errorf("pack query: %w", err)
 	}
-	for _, network := range networks {
-		s, err := sealQuery(c, msg, network, p.header != nil)
+	for i, network := range networks {
+		s, err := sealQuery(c, msg, network, p.header != nil, d.Info().MTU)
 		if err != nil {
 			return nil, err
 		}
@@ -464,6 +492,12 @@ func exchangeDNSCrypt(ctx context.Context, d model.TunnelDialer, p path, c *cert
 		r := new(dns.Msg)
 		if err := r.Unpack(plain); err != nil {
 			return nil, fmt.Errorf("unpack response: %w", err)
+		}
+		// Some resolvers zero the ID of a truncated UDP reply. The box already
+		// authenticates it and its nonce ties it to this query, and nothing is
+		// taken from it: it only sends us on to TCP.
+		if r.Truncated && network == "udp" && i < len(networks)-1 {
+			continue
 		}
 		if err := checkReply(q, r); err != nil {
 			return nil, err

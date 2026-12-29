@@ -139,6 +139,18 @@ func ParseStamp(s string) (Stamp, error) {
 	return st, nil
 }
 
+// ParseHopStamp checks that a configured stamp belongs to its relay or resolver list.
+func ParseHopStamp(raw string, relay bool) (Stamp, error) {
+	st, err := ParseStamp(raw)
+	if err != nil {
+		return Stamp{}, err
+	}
+	if relay != (st.Proto == StampDNSCryptRelay || st.Proto == StampODoHRelay) {
+		return Stamp{}, fmt.Errorf("stamp type 0x%02x does not belong here", st.Proto)
+	}
+	return st, nil
+}
+
 // withPort normalises "ip", "ip:port", "[v6]" and "[v6]:port". Only literal
 // addresses are accepted: a hostname here would need a lookup.
 func withPort(a string) (string, error) {

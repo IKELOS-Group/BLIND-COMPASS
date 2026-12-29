@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +26,8 @@ type Store struct {
 	db       *sql.DB
 	vault    model.SecretVault
 	zonesDir string
+
+	poolSizeWarn sync.Once
 
 	// Serialize local commits and notifications so watchers see revisions in order.
 	applyMu  sync.Mutex
@@ -219,6 +222,12 @@ func (s *Store) Load(ctx context.Context) (*model.Config, int64, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, 0, fmt.Errorf("finish config load: %w", err)
 	}
+	if cfg.Upstream.PoolSize == 1 {
+		cfg.Upstream.PoolSize = 2
+		s.poolSizeWarn.Do(func() {
+			slog.Warn("Raised stored upstream.pool_size from 1 to 2 to allow two operator-disjoint routes")
+		})
+	}
 	return cfg, rev, nil
 }
 
@@ -311,7 +320,7 @@ func settings(c *model.Config) []setting {
 	return []setting{
 		{"version", &c.Version}, {"site", &c.Site}, {"blocking", &c.Blocking}, {"protections", &c.Protections},
 		{"reverse_resolvers", &c.ReverseResolvers},
-		{"vpn", &c.VPN}, {"upstream", &c.Upstream}, {"cache", &c.Cache},
+		{"vpn", &c.VPN}, {"upstream", &c.Upstream}, {"cache", &c.Cache}, {"dnssec", &c.DNSSEC},
 		{"archive", &c.Archive},
 		{"assistant", &c.Assistant}, {"auth", &c.Auth},
 		{"telemetry", &c.Telemetry}, {"tls", &c.TLS}, {"ha", &c.HA},
@@ -467,13 +476,14 @@ func readConfig(ctx context.Context, tx *sql.Tx) (*model.Config, int64, error) {
 	c := &model.Config{
 		Archive:   defaultArchive,
 		Assistant: defaultAssistant,
+		DNSSEC:    defaultDNSSEC(),
 		Listeners: []model.ListenerConfig{}, Views: []model.ViewConfig{},
 		Zones: []model.ZoneConfig{}, Blocklists: []model.BlocklistConfig{}, Rules: []model.RuleConfig{},
 	}
 	for _, item := range settings(c) {
 		var data []byte
 		if err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", item.key).Scan(&data); err != nil {
-			if (item.key == "reverse_resolvers" || item.key == "auth") && errors.Is(err, sql.ErrNoRows) {
+			if (item.key == "reverse_resolvers" || item.key == "auth" || item.key == "dnssec") && errors.Is(err, sql.ErrNoRows) {
 				continue // Older databases omit these settings.
 			}
 			return nil, 0, fmt.Errorf("read %s setting: %w", item.key, err)
@@ -482,6 +492,7 @@ func readConfig(ctx context.Context, tx *sql.Tx) (*model.Config, int64, error) {
 			return nil, 0, fmt.Errorf("decode %s setting: %w", item.key, err)
 		}
 	}
+	defaultLaterSettings(&c.Upstream)
 	if err := readItems(ctx, tx, "listeners", &c.Listeners); err != nil {
 		return nil, 0, err
 	}

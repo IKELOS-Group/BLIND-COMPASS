@@ -156,10 +156,9 @@ func TestConfigureEnforcesNewLimits(t *testing.T) {
 		}
 		check(t, e, bad, good)
 	})
-	t.Run("require_dnssec", func(t *testing.T) {
+	t.Run("dnssec", func(t *testing.T) {
 		e, _, c := fullPool(t, Options{})
 		bad, good := spoil(e, func(r *route) { r.dnssec = false })
-		c.RequireDNSSEC = true
 		if err := e.Configure(c); err != nil {
 			t.Fatal(err)
 		}
@@ -183,6 +182,11 @@ func TestConfigureEnforcesNewLimits(t *testing.T) {
 	t.Run("pool_size", func(t *testing.T) {
 		e, _, c := fullPool(t, Options{})
 		routes := liveRoutes(e, "t1")
+		partner := slices.IndexFunc(routes, func(r *route) bool { return operatorDisjoint(routes[0], r) })
+		if partner < 0 {
+			t.Fatal("missing disjoint fixture route")
+		}
+		routes[1], routes[partner] = routes[partner], routes[1]
 		e.mu.Lock()
 		for i, r := range routes {
 			r.ewma = time.Duration(i+1) * time.Millisecond
@@ -227,7 +231,7 @@ func TestExpiringCertificateNotRefetchedPerQuery(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
 	res.SetCert(upstreamtest.CertOptions{Serial: 1, NotBefore: time.Now().Add(-23 * time.Hour), NotAfter: time.Now().Add(30 * time.Minute)})
 	d := newDialer("t1", "mullvad")
-	e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+	e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 	verify(t, e, d)
 	before := res.Certs.Load()
 	for range 5 {
@@ -243,16 +247,13 @@ func TestExpiredODoHKeyRoutesAreDropped(t *testing.T) {
 	w := newODoHWorld(t)
 	d := newDialer("t1", "mullvad")
 	configs := func(context.Context, string) ([]byte, error) { return w.target.Configs(), nil }
-	e := newEngine(t, d, Options{ODoHConfigs: configs, RootCAs: w.ca.Pool(), MaintainInterval: 20 * time.Millisecond}, w.cfg)
+	e := newTrustedEngine(t, d, Options{ODoHConfigs: configs, RootCAs: w.ca.Pool(), MaintainInterval: 20 * time.Millisecond}, w.cfg)
 	verify(t, e, d)
 	eventually(t, "an ODoH route", func() bool { return activeODoH(e, "t1") && idle(e) })
 	e.mu.Lock()
-	for host, keys := range e.keys {
-		for _, k := range keys {
-			k.fetched = time.Now().Add(-25 * time.Hour)
-		}
-		// The source is down too, so nothing replaces them.
-		e.tunnels["t1"].keyTried[host] = keyAttempt{at: time.Now()}
+	for authority, k := range e.keys {
+		k.trusted[0].fetched = time.Now().Add(-25 * time.Hour)
+		e.tunnels["t1"].keyTried[authority] = keyAttempt{at: time.Now()}
 	}
 	e.mu.Unlock()
 	eventually(t, "the dead route to go", func() bool { return !activeODoH(e, "t1") })
@@ -306,23 +307,21 @@ func TestRefreshRefillsReplacedRoutes(t *testing.T) {
 	})
 }
 
-func TestTrimMixedPoolToOneKeepsDNSCrypt(t *testing.T) {
+func TestTrimMixedPoolKeepsDNSCrypt(t *testing.T) {
 	e, _, c := fullPool(t, Options{})
-	c.PoolSize = 1
+	c.PoolSize = 2
 	if err := e.Configure(c); err != nil {
 		t.Fatal(err)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.set.protocols = []string{protoDNSCrypt, protoODoH}
-	plain := &route{resolver: &server{stamp: Stamp{Proto: StampDNSCrypt}}, ewma: time.Second}
-	odoh := &route{resolver: &server{stamp: Stamp{Proto: StampODoHTarget}}, ewma: time.Millisecond}
-	if plain.resolver.protocol() != protoDNSCrypt || odoh.resolver.protocol() != protoODoH {
-		t.Fatal("fixture protocols")
-	}
-	tun := &tunnel{routes: []*route{odoh, plain}}
+	plain := &route{resolver: &server{operator: "plain", stamp: Stamp{Proto: StampDNSCrypt}}, ewma: time.Second}
+	odoh := &route{resolver: &server{operator: "odoh", stamp: Stamp{Proto: StampODoHTarget}}, ewma: time.Millisecond}
+	other := &route{resolver: &server{operator: "other", stamp: Stamp{Proto: StampODoHTarget}}, ewma: time.Second}
+	tun := &tunnel{routes: []*route{odoh, plain, other}}
 	e.trimLocked(tun)
-	if len(tun.routes) != 1 || tun.routes[0] != plain {
-		t.Errorf("kept %d routes, want only the DNSCrypt one", len(tun.routes))
+	if !slices.Equal(tun.routes, []*route{odoh, plain}) {
+		t.Errorf("kept %v, want the fastest ODoH route and one DNSCrypt route", tun.routes)
 	}
 }

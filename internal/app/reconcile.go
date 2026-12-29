@@ -37,6 +37,7 @@ type appliedState struct {
 	archiveNode string
 	assistant   model.AssistantConfig
 	upstream    model.UpstreamConfig
+	dnssec      model.DNSSECConfig
 	vpn         model.VPNConfig
 	vpnHAMode   string
 	tls         model.TLSConfig
@@ -88,6 +89,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 	curViews := a.curViews
 	curZones := a.curZones
 	curCache := a.curCache
+	curValidator := a.curValidator
 	a.stateMu.Unlock()
 
 	var errs []error
@@ -108,6 +110,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 	vpnChanged := !prev.initialized || prev.vpnFailed || prev.vpnHAMode != cfg.HA.Mode || !reflect.DeepEqual(prev.vpn, cfg.VPN)
 	tlsChanged := !prev.initialized || !reflect.DeepEqual(prev.tls, cfg.TLS)
 	haChanged := !prev.initialized || prev.haFailed || prev.ha != cfg.HA
+	dnssecChanged := !prev.initialized || !reflect.DeepEqual(prev.dnssec, cfg.DNSSEC)
 	nextDNSListeners := filterPlainDNSListeners(cfg.Listeners)
 	dnsListenersChanged := !prev.initialized || !reflect.DeepEqual(prev.dnsListen, nextDNSListeners)
 	nextEncListeners := filterEncryptedListeners(cfg.Listeners)
@@ -189,11 +192,31 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 		}
 	}
 
+	nextValidator := curValidator
+	dnssecOK := false
+	if dnssecChanged {
+		// A new validator also drops the keys trusted under the old anchors.
+		built, err := newValidator(cfg.DNSSEC)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("dnssec: %w", err))
+		} else {
+			nextValidator, dnssecOK = built, true
+		}
+	}
+
+	// A new trust policy takes an empty cache with it, swapped in together:
+	// nothing validated under the old anchors is served under the new ones.
+	replaceCache := cacheChanged || dnssecOK
 	nextCache := curCache
 	var oldCache *cache.Cache
-	if cacheChanged {
+	if replaceCache {
 		nextCache = cache.New(cfg.Cache, a.engine.Resolve)
 		oldCache = curCache
+	}
+
+	// Before the upstream is configured: admission tests for what validation needs.
+	if dnssecOK {
+		a.engine.SetValidator(nextValidator)
 	}
 
 	upstreamOK := false
@@ -231,7 +254,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 	}
 
 	// Phase 2: swap pipeline components atomically.
-	if viewsChanged || zonesChanged || filterChanged || upstreamChanged || vpnChanged || cacheChanged || newQLog != nil {
+	if viewsChanged || zonesChanged || filterChanged || upstreamChanged || vpnChanged || cacheChanged || dnssecChanged || newQLog != nil {
 		if newQLog != nil {
 			oldQLog = a.qlog.swap(newQLog)
 		}
@@ -239,6 +262,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 		a.curViews = nextViews
 		a.curZones = nextZones
 		a.curCache = nextCache
+		a.curValidator = nextValidator
 		a.stateMu.Unlock()
 
 		var classifier model.ViewClassifier
@@ -252,7 +276,8 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 		// Cache hits and refreshes must obey the same policy as fresh upstream queries.
 		var upstream model.UpstreamResolver
 		var queryCache *cache.Cache
-		if filterEngine != nil && (!upstreamChanged || upstreamOK) && (!vpnChanged || vpnOK) {
+		if filterEngine != nil && (!upstreamChanged || upstreamOK) && (!vpnChanged || vpnOK) &&
+			(!cfg.DNSSEC.Enabled() || nextValidator != nil) {
 			upstream, queryCache = a.engine, nextCache
 		}
 		a.pipeline.SetComponents(dnsserver.Components{
@@ -263,6 +288,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 			Upstream:   upstream,
 			Log:        a.reverse,
 			Metrics:    a.metrics,
+			Validator:  nextValidator,
 		})
 	}
 
@@ -347,7 +373,7 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 
 	// Flush cache ONLY when views, zones, filters, or upstream policy changed
 	// (and the cache was not just replaced with a fresh one).
-	if !cacheChanged && nextCache != nil && (viewsOK || zonesOK || filterOK || upstreamOK) {
+	if !replaceCache && nextCache != nil && (viewsOK || zonesOK || filterOK || upstreamOK) {
 		nextCache.Flush()
 	}
 
@@ -394,6 +420,9 @@ func (a *App) applyRevision(cfg *model.Config, rev int64, initial bool) {
 	}
 	if upstreamOK {
 		a.applied.upstream = cfg.Upstream
+	}
+	if dnssecOK {
+		a.applied.dnssec = cfg.DNSSEC.Clone()
 	}
 	if vpnOK {
 		a.applied.vpn = cfg.VPN

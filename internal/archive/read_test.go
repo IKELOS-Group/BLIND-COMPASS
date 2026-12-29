@@ -489,7 +489,8 @@ func TestArchiveReadsFallbackWhenClientNameColumnMissing(t *testing.T) {
 	if err != nil || len(top.Rows) != 1 || top.Rows[0].Client != "10.0.0.5" {
 		t.Fatalf("Top(client_identity) fallback = %+v, %v", top, err)
 	}
-	ov, err := a.Overview(t.Context(), OverviewRequest{})
+	day := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	ov, err := a.Overview(t.Context(), OverviewRequest{Filter: Filter{From: day, To: day.Add(24 * time.Hour)}})
 	if err != nil || ov.Totals.Total != 2 || len(ov.TopClients) != 1 || ov.TopClients[0].Client != "10.0.0.5" {
 		t.Fatalf("Overview fallback = %+v, %v", ov, err)
 	}
@@ -500,5 +501,138 @@ func TestArchiveReadsFallbackWhenClientNameColumnMissing(t *testing.T) {
 	}
 	if _, err := a.Top(t.Context(), TopRequest{By: "client_name"}); !errors.As(err, &input) {
 		t.Fatalf("expected InputError when grouping by missing client_name, got %v", err)
+	}
+}
+
+func TestArchiveSearchDNSSECOutcome(t *testing.T) {
+	f := newFake(t, func(w http.ResponseWriter, _ *http.Request, in chRequest) {
+		if strings.Contains(in.sql, "verdict, do, cd, ad, ede") {
+			fmt.Fprint(w, `{"data":[{"event_id":1,"verdict":"bogus","do":true,"cd":false,"ad":true,"ede":[0,65535]},{"event_id":2,"verdict":"","do":false,"cd":false,"ad":false,"ede":[]}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"event_id":1},{"event_id":2}]}`)
+	})
+	a, cfg := testArchive(t, f)
+	a.Configure(cfg, "secondary", "test-node")
+	at := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	res, err := a.Search(t.Context(), SearchRequest{Filter: Filter{From: at, To: at.Add(time.Hour)}})
+	if err != nil || len(res.Rows) != 2 {
+		t.Fatalf("Search = %+v, %v", res, err)
+	}
+	row, old := res.Rows[0], res.Rows[1]
+	if row.Verdict != "bogus" || !row.DO || row.CD || !row.AD || len(row.EDE) != 2 || row.EDE[0] != 0 || row.EDE[1] != 65535 {
+		t.Fatalf("Search DNSSEC outcome = %+v", row.DNSSECOutcome)
+	}
+	if old.Verdict != "" || old.DO || old.CD || old.AD || len(old.EDE) != 0 {
+		t.Fatalf("Search old row DNSSEC outcome = %+v", old.DNSSECOutcome)
+	}
+}
+
+func TestArchiveTopFiltersBogusByName(t *testing.T) {
+	f := newFake(t, nil)
+	a, cfg := testArchive(t, f)
+	a.Configure(cfg, "secondary", "test-node")
+	var req TopRequest
+	if err := json.Unmarshal([]byte(`{"by":"name","filter":{"from":"2026-12-28T00:00:00Z","to":"2026-12-28T01:00:00Z","verdict":"bogus","ede":0}}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Top(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	in := f.next(t)
+	requireSQL(t, in, "SELECT name AS key", "verdict = {verdict:String}", "has(ede, {ede:UInt16})", "GROUP BY key")
+	if in.params.Get("param_verdict") != "bogus" || in.params.Get("param_ede") != "0" {
+		t.Fatalf("unexpected DNSSEC parameters: %v", in.params)
+	}
+}
+
+func TestArchiveOverviewCountsBogus(t *testing.T) {
+	f := newFake(t, func(w http.ResponseWriter, _ *http.Request, in chRequest) {
+		if strings.Contains(in.sql, "countIf(verdict = 'bogus') AS bogus") {
+			fmt.Fprint(w, `{"data":[{"at":"2026-12-28T00:00:00Z","total":4,"failed":2,"refused":1,"bogus":2},{"at":"2026-12-28T00:01:00Z","total":2,"failed":1,"bogus":1}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[]}`)
+	})
+	a, cfg := testArchive(t, f)
+	a.Configure(cfg, "secondary", "test-node")
+	at := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	out, err := a.Overview(t.Context(), OverviewRequest{Filter: Filter{From: at, To: at.Add(3 * time.Minute)}})
+	if err != nil || len(out.Series) != 3 {
+		t.Fatalf("Overview = %+v, %v", out, err)
+	}
+	if out.Totals.Failed != 3 || out.Totals.Refused != 1 || out.Series[0].Failed != 3 ||
+		out.Totals.Bogus != 3 || out.Series[0].Bogus != 2 || out.Series[1].Bogus != 1 || out.Series[2].Bogus != 0 {
+		t.Fatalf("Overview counts = %+v", out)
+	}
+}
+
+func TestArchiveReadsFallbackWhenDNSSECColumnsMissing(t *testing.T) {
+	for _, missingClientName := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing_client_name=%t", missingClientName), func(t *testing.T) {
+			f := newFake(t, func(w http.ResponseWriter, _ *http.Request, in chRequest) {
+				sql := in.sql
+				var missing []string
+				if missingClientName && strings.Contains(sql, "client_name") && !strings.Contains(sql, "'' AS client_name") {
+					missing = append(missing, "'client_name'")
+				}
+				if strings.Contains(sql, "verdict") {
+					missing = append(missing, "'verdict'")
+				}
+				if strings.Contains(sql, "has(ede,") {
+					missing = append(missing, "'ede'")
+				}
+				if len(missing) > 0 {
+					w.Header().Set("X-ClickHouse-Exception-Code", "47")
+					http.Error(w, "Missing columns: "+strings.Join(missing, " ")+" while processing query: "+sql, http.StatusBadRequest)
+					return
+				}
+				switch {
+				case strings.HasPrefix(sql, "SELECT time, node, event_id"):
+					if strings.Contains(sql, "client, client_name") {
+						fmt.Fprint(w, `{"data":[{"event_id":1,"client_name":"laptop.lan"}]}`)
+					} else {
+						fmt.Fprint(w, `{"data":[{"event_id":1}]}`)
+					}
+				case strings.Contains(sql, "countIf(source = 'blocked')"):
+					fmt.Fprint(w, `{"data":[{"at":"2026-12-28T00:00:00Z","total":1,"failed":1}]}`)
+				default:
+					fmt.Fprint(w, `{"data":[]}`)
+				}
+			})
+			a, cfg := testArchive(t, f)
+			a.Configure(cfg, "secondary", "test-node")
+			at := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+			base := Filter{From: at, To: at.Add(time.Minute)}
+			wantClientName := "laptop.lan"
+			if missingClientName {
+				wantClientName = ""
+			}
+			res, err := a.Search(t.Context(), SearchRequest{Filter: base})
+			if err != nil || len(res.Rows) != 1 || res.Rows[0].Verdict != "" || res.Rows[0].ClientName != wantClientName {
+				t.Fatalf("Search fallback = %+v, %v", res, err)
+			}
+			out, err := a.Overview(t.Context(), OverviewRequest{Filter: base})
+			if err != nil || out.Totals.Total != 1 || out.Totals.Bogus != 0 || len(out.Series) != 1 || out.Series[0].Failed != 1 || out.Series[0].Bogus != 0 {
+				t.Fatalf("Overview fallback = %+v, %v", out, err)
+			}
+			for _, condition := range []string{`"verdict":"bogus"`, `"ede":6`} {
+				filter := base
+				if err := json.Unmarshal([]byte("{"+condition+"}"), &filter); err != nil {
+					t.Fatal(err)
+				}
+				_, searchErr := a.Search(t.Context(), SearchRequest{Filter: filter})
+				_, topErr := a.Top(t.Context(), TopRequest{Filter: filter, By: "name"})
+				_, overviewErr := a.Overview(t.Context(), OverviewRequest{Filter: filter})
+				_, newErr := a.NewKeys(t.Context(), NewRequest{Filter: filter, By: "name", Since: at})
+				_, seriesErr := a.Series(t.Context(), SeriesRequest{Filter: filter, StepSeconds: 60})
+				for _, err := range []error{searchErr, topErr, overviewErr, newErr, seriesErr} {
+					var input InputError
+					if !errors.As(err, &input) {
+						t.Errorf("expected InputError for %s, got %v", condition, err)
+					}
+				}
+			}
+		})
 	}
 }

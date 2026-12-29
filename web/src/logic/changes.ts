@@ -25,6 +25,8 @@ export function duration(s: number): string {
 const short = (d: string) => d.replace(/([hm])0s$/, '$1').replace(/h0m$/, 'h').replace(/m(?=\d)/, 'm ').replace(/h(?=\d)/, 'h ')
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const set = <T,>(a: T[] | null | undefined) => a ?? []
+export const defaultODoHShare = 50
+
 const onOff = (v: unknown) => (v ? 'on' : 'off')
 
 export function changes(saved: Settings, draft: Settings, locations: Location[]): string[] {
@@ -80,12 +82,13 @@ export function changes(saved: Settings, draft: Settings, locations: Location[])
   const u = saved.upstream
   const v = draft.upstream
   value('Latency limit', u.max_rtt_ms, v.max_rtt_ms, ' ms')
+  value('Backup latency limit', u.backup_max_rtt_ms, v.backup_max_rtt_ms, ' ms')
   value('Path', u.hops, v.hops)
   list('Protocols', u.protocols, v.protocols)
+  value('ODoH share', u.odoh_share ?? defaultODoHShare, v.odoh_share ?? defaultODoHShare, '%')
   value('Routes per tunnel', u.pool_size, v.pool_size)
   if (u.retry_after !== v.retry_after) out.push(`Retry after: ${short(u.retry_after)} → ${short(v.retry_after)}`)
   list('Excluded operators', u.exclude_operators, v.exclude_operators)
-  flag('Require DNSSEC', u.require_dnssec, v.require_dnssec)
   flag('Distinct jurisdictions per hop', u.require_distinct_jurisdictions, v.require_distinct_jurisdictions)
   flag('Only my stamps', u.exclusive, v.exclusive)
   if (!same(set(u.relays), set(v.relays))) out.push('Change extra relays')

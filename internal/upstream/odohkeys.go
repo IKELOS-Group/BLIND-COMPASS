@@ -3,23 +3,19 @@ package upstream
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
+	"net/http"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"blind-compass/internal/model"
 )
-
-// Why keys are tied to tunnels:
-//
-// ODoH queries reach a target through a relay, so the target never sees our VPN
-// exit. Fetching its key does show it one. A target can hand every fetcher a
-// different key, so queries sealed with a key fetched over exit X would tell it
-// that they come from X. A key is therefore never used on the tunnel that
-// fetched it: it waits for the next rotation, or for another scatter tunnel.
-// The rule is applied when a route is paired and again on every send.
 
 const (
 	odohWellKnown = "/.well-known/odohconfigs"
@@ -28,103 +24,239 @@ const (
 	odohMaxAge       = 24 * time.Hour // never use a key older than this
 	odohFetchRetry   = time.Minute    // between fetches of a target on one tunnel
 	odohFetchTimeout = 5 * time.Second
-	odohKeysKept     = 4
+	odohConfirmMin   = 2 * time.Minute
+	odohConfirmMax   = 10 * time.Minute
+	odohCoolingOff   = time.Hour
 )
 
-var errNoODoHKey = errors.New("no ODoH target key is usable on this tunnel")
+var (
+	errNoODoHKey  = errors.New("no ODoH target key is usable on this tunnel")
+	errDirectODoH = errors.New("ODoH requires a VPN tunnel")
+)
 
-// odohKey is one fetched target key. fetchedBy is "" when the key came from
-// Options.ODoHConfigs, which involves no tunnel.
-type odohKey struct {
-	config    *odohConfig
-	fetchedBy string
-	fetched   time.Time
-	rejected  bool // the target answered 401
+func isODoHKeyFailure(err error) bool {
+	var status httpStatus
+	return errors.Is(err, errODoHDecrypt) || (errors.As(err, &status) && status == http.StatusUnauthorized)
 }
 
-// usableKeyLocked returns the newest key for host that tunnelID may use.
-func (e *Engine) usableKeyLocked(host, tunnelID string) *odohConfig {
-	for _, k := range e.keys[host] {
-		if !k.rejected && k.fetchedBy != tunnelID && time.Since(k.fetched) < odohMaxAge {
-			return k.config
-		}
+// An exit's instance ID can change on reconnect. Either a matching server
+// name or a shared endpoint network is enough to rule out independence.
+type odohExit struct {
+	name string
+	addr netip.Addr
+}
+
+func exitIdentity(info model.TunnelInfo) odohExit {
+	return odohExit{strings.ToLower(strings.TrimSpace(info.Name)), info.EndpointAddr.Unmap().WithZone("")}
+}
+
+func (x odohExit) valid() bool { return x.name != "" && x.addr.IsValid() && !x.addr.IsUnspecified() }
+
+func (x odohExit) same(y odohExit) bool {
+	return x.name == y.name || x.addr == y.addr || x.sameNetwork(y)
+}
+
+func (x odohExit) sameNetwork(y odohExit) bool {
+	return x.valid() && y.valid() && networkPrefix(x.addr) == networkPrefix(y.addr)
+}
+
+type odohVote struct {
+	exit    odohExit
+	config  *odohConfig
+	fetched time.Time
+}
+
+// Each target holds at most two votes in a pending round and the two votes
+// supporting its trusted key. After two exits disagree, one further vote
+// either confirms a key or ends the round.
+type odohTrust struct {
+	trusted       [2]odohVote // oldest confirming fetch first
+	pending       []odohVote
+	lastAttempt   time.Time
+	confirmAfter  time.Time
+	cooldownUntil time.Time
+	fetching      bool
+	suspect       *odohConfig // needs an independent check after a relay failure
+}
+
+func odohAuthority(host string) string {
+	name, port := hostPort(host)
+	return fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSuffix(name, ".")), port)
+}
+
+func sameODoHKey(a, b *odohConfig) bool {
+	kemA, kdfA, aeadA := a.suite.Params()
+	kemB, kdfB, aeadB := b.suite.Params()
+	return kemA == kemB && kdfA == kdfB && aeadA == aeadB &&
+		bytes.Equal(a.keyID, b.keyID) && bytes.Equal(a.key, b.key)
+}
+
+func (k *odohTrust) usable(now time.Time) *odohConfig {
+	if k == nil || now.Sub(k.trusted[0].fetched) >= odohMaxAge {
+		return nil
 	}
-	return nil
+	return k.trusted[0].config
 }
 
-// shouldFetchLocked reports whether t should fetch host's key now. Two tunnels
-// must have fetched for every tunnel to have a key it may use, so fetching goes
-// on until there are two recent ones.
+func (e *Engine) usableKeyLocked(host string, info model.TunnelInfo) *odohConfig {
+	if info.Direct {
+		return nil
+	}
+	return e.keys[odohAuthority(host)].usable(e.opts.ODoHNow())
+}
+
+func (k *odohTrust) expirePending(now time.Time) {
+	k.pending = slices.DeleteFunc(k.pending, func(v odohVote) bool {
+		return now.Sub(v.fetched) >= odohMaxAge
+	})
+}
+
+func (k *odohTrust) observed(exit odohExit) bool {
+	return slices.ContainsFunc(k.pending, func(v odohVote) bool { return exit.same(v.exit) })
+}
+
 func (e *Engine) shouldFetchLocked(t *tunnel, host string) bool {
-	if time.Since(t.keyTried[host].at) < odohFetchRetry {
+	now, exit := e.opts.ODoHNow(), exitIdentity(t.info)
+	if t.info.Direct || !exit.valid() || now.Sub(t.keyTried[odohAuthority(host)].at) < odohFetchRetry {
 		return false
 	}
-	recent := 0
-	for _, k := range e.keys[host] {
-		if k.rejected || time.Since(k.fetched) >= odohRefreshAfter {
-			continue
-		}
-		if k.fetchedBy == t.info.ID || e.opts.ODoHConfigs != nil {
+	k := e.keys[odohAuthority(host)]
+	if k == nil {
+		return true
+	}
+	if k.fetching || now.Sub(k.lastAttempt) < odohFetchRetry || now.Before(k.cooldownUntil) || now.Before(k.confirmAfter) {
+		return false
+	}
+	if k.suspect != nil {
+		return true
+	}
+	if k.usable(now) != nil && now.Sub(k.trusted[0].fetched) < odohRefreshAfter {
+		return false
+	}
+	k.expirePending(now)
+	if !k.observed(exit) {
+		return true
+	}
+	// A lone vote needs an independent exit. Once exits disagree, favour a
+	// third exit, but let the original exits recheck a possible rotation if
+	// those are the only exits available.
+	if len(k.pending) < 2 {
+		return false
+	}
+	for _, other := range e.tunnels {
+		x := exitIdentity(other.info)
+		if e.set.odohReserve(other.info) != 0 && x.valid() && !k.observed(x) &&
+			slices.ContainsFunc(other.routes, isDNSCrypt) {
 			return false
 		}
-		recent++
 	}
-	return recent < 2
+	return true
 }
 
-// storeKeyLocked keeps the newest key of each fetching tunnel, newest first.
-func (e *Engine) storeKeyLocked(host, fetchedBy string, c *odohConfig) {
-	keys := slices.DeleteFunc(e.keys[host], func(k *odohKey) bool { return k.fetchedBy == fetchedBy })
-	keys = slices.Insert(keys, 0, &odohKey{config: c, fetchedBy: fetchedBy, fetched: time.Now()})
-	e.keys[host] = keys[:min(len(keys), odohKeysKept)]
+func (e *Engine) confirmationDelay() time.Duration {
+	lo, hi := e.opts.ODoHConfirmMin, e.opts.ODoHConfirmMax
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(hi-lo)+1))
+	if err != nil {
+		panic(err) // crypto/rand does not fail on supported systems
+	}
+	return lo + time.Duration(n.Int64())
 }
 
-// keyRejected handles a 401: the key is no longer used anywhere, and routes left
-// without one are dropped (not quarantined) until a successor is usable. Keys
-// are only marked, so a relay faking a 401 cannot erase the cache.
-func (e *Engine) keyRejected(host string, c *odohConfig, refill bool) {
+// observeKeyLocked returns whether agreement changed the usable key and
+// whether a further mismatch after two exits disagreed triggered cooling off.
+func (e *Engine) observeKeyLocked(k *odohTrust, vote odohVote) (changed, cooldown bool) {
+	now := vote.fetched
+	before := k.usable(now)
+	k.expirePending(now)
+	disputed := len(k.pending) == 2
+	k.pending = slices.DeleteFunc(k.pending, func(v odohVote) bool { return vote.exit.same(v.exit) })
+	for _, v := range k.pending {
+		if sameODoHKey(v.config, vote.config) {
+			k.trusted = [2]odohVote{v, vote}
+			if k.suspect != nil && !sameODoHKey(k.suspect, vote.config) {
+				k.suspect = nil
+			}
+			k.pending = nil
+			k.confirmAfter = time.Time{}
+			return before == nil || !sameODoHKey(before, vote.config), false
+		}
+	}
+	if disputed {
+		k.pending = nil
+		k.confirmAfter = time.Time{}
+		k.cooldownUntil = now.Add(odohCoolingOff)
+		return false, true
+	}
+	k.pending = append(k.pending, vote)
+	k.confirmAfter = now.Add(e.confirmationDelay())
+	select {
+	case e.odohWake <- struct{}{}:
+	default:
+	}
+	return false, false
+}
+
+// A missed deadline is retried by maintenance or when a new tunnel appears.
+func (e *Engine) nextODoHConfirmationLocked() time.Duration {
+	now := e.opts.ODoHNow()
+	var next time.Duration
+	for _, k := range e.keys {
+		if k.confirmAfter.IsZero() {
+			continue
+		}
+		deadline := k.confirmAfter
+		if spacing := k.lastAttempt.Add(odohFetchRetry); deadline.Before(spacing) {
+			deadline = spacing
+		}
+		d := deadline.Sub(now)
+		if d > 0 && (next == 0 || d < next) {
+			next = d
+		}
+	}
+	return next
+}
+
+// checkKeyAfterRelayFailure schedules a fresh fetch from the target itself.
+func (e *Engine) checkKeyAfterRelayFailure(host string, c *odohConfig, refill bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, k := range e.keys[host] {
-		if bytes.Equal(k.config.keyID, c.keyID) {
-			k.rejected = true
-		}
+	k := e.keys[odohAuthority(host)]
+	if k == nil || k.trusted[0].config == nil || !sameODoHKey(k.trusted[0].config, c) {
+		return
 	}
-	// A 401 is worth an immediate refresh everywhere, but only once per retry
-	// interval however many arrive.
-	refresh := time.Since(e.rejectedAt[host]) >= odohFetchRetry
-	if refresh {
-		e.rejectedAt[host] = time.Now()
-	}
-	for _, x := range e.tunnels {
-		if refresh {
-			delete(x.keyTried, host)
-		}
-		x.routes = slices.DeleteFunc(x.routes, func(r *route) bool { return !e.keyedLocked(x.info.ID, r) })
-		// A trace invalidates the rejected key too. Normal maintenance can
-		// refill the pool without starting route probes from the trace.
+	if k.suspect == nil {
+		k.suspect = c
 		if refill {
-			e.startFillLocked(x)
+			for _, t := range e.tunnels {
+				if e.odohWorkLocked(t) {
+					e.startFillLocked(t)
+				}
+			}
+		}
+	}
+}
+
+func (e *Engine) keysChangedLocked(refill bool, except *tunnel) {
+	for _, t := range e.tunnels {
+		e.dropRoutesLocked(t, func(r *route) bool { return !e.keyedLocked(t.info, r) })
+		if refill && t != except {
+			e.startFillLocked(t)
 		}
 	}
 }
 
 // keyedLocked reports whether r has what it needs to send on tunnelID.
-func (e *Engine) keyedLocked(tunnelID string, r *route) bool {
-	return r.resolver.protocol() != protoODoH || e.usableKeyLocked(r.resolver.stamp.Host, tunnelID) != nil
+func (e *Engine) keyedLocked(info model.TunnelInfo, r *route) bool {
+	return !isODoH(r) || e.usableKeyLocked(r.resolver.stamp.Host, info) != nil
 }
 
-// odohReserveLocked is how many pool slots are meant for ODoH; 0 when off or
-// when the only slot is needed for DNSCrypt.
-func (e *Engine) odohReserveLocked() int {
-	s := e.set
-	if s.poolSize < 2 || !s.policy.threeHop || !slices.Contains(s.protocols, protoODoH) {
+// odohReserve reserves one slot for DNSCrypt hostname lookups at every share.
+func (s settings) odohReserve(info model.TunnelInfo) int {
+	if info.Direct || s.odohShare == 0 || s.poolSize < 2 || !s.policy.threeHop ||
+		!slices.Contains(s.protocols, protoODoH) {
 		return 0
 	}
-	if !slices.Contains(s.protocols, protoDNSCrypt) {
-		return s.poolSize
-	}
-	return max(1, s.poolSize/3)
+	return min(s.poolSize-1, max(1, s.poolSize*s.odohShare/100))
 }
 
 // targetsLocked lists the ODoH targets whose keys are wanted.
@@ -139,21 +271,23 @@ func (e *Engine) targetsLocked() (out []*server) {
 
 // odohWorkLocked reports whether a full pool still has ODoH business on t.
 func (e *Engine) odohWorkLocked(t *tunnel) bool {
-	reserve := e.odohReserveLocked()
+	reserve := e.set.odohReserve(t.info)
 	if reserve == 0 || !slices.ContainsFunc(t.routes, isDNSCrypt) {
 		return false
 	}
-	short := countODoH(t.routes) < reserve
+	short := countODoH(e.set.primaries(t.routes)) < reserve || !e.hasServingPairLocked(t)
 	return slices.ContainsFunc(e.targetsLocked(), func(s *server) bool {
-		return e.shouldFetchLocked(t, s.stamp.Host) || (short && e.usableKeyLocked(s.stamp.Host, t.info.ID) != nil)
+		return e.shouldFetchLocked(t, s.stamp.Host) || (short && e.usableKeyLocked(s.stamp.Host, t.info) != nil)
 	})
 }
+
+func isODoH(r *route) bool { return r.resolver.protocol() == protoODoH }
 
 func isDNSCrypt(r *route) bool { return r.resolver.protocol() == protoDNSCrypt }
 
 func countODoH(routes []*route) (n int) {
 	for _, r := range routes {
-		if r.resolver.protocol() == protoODoH {
+		if isODoH(r) {
 			n++
 		}
 	}
@@ -165,103 +299,184 @@ type keyAttempt struct {
 	err error
 }
 
-// fetchKeys fetches, over t, the target keys that are due.
+// fetchKeys reserves a target globally before I/O. All exits share its
+// one-minute spacing, even on failure, rebenchmark, or key rejection.
 func (e *Engine) fetchKeys(ctx context.Context, t *tunnel, d model.TunnelDialer) {
+	type fetch struct {
+		target   *server
+		state    *odohTrust
+		checking *odohConfig
+		exit     odohExit
+	}
 	e.mu.Lock()
-	var due []*server
+	if d.Info().Direct || e.set.odohReserve(t.info) == 0 || !slices.ContainsFunc(t.routes, isDNSCrypt) {
+		e.mu.Unlock()
+		return
+	}
+	var due []fetch
 	for _, s := range e.targetsLocked() {
-		if e.shouldFetchLocked(t, s.stamp.Host) {
-			t.keyTried[s.stamp.Host] = keyAttempt{at: time.Now()}
-			due = append(due, s)
+		if !e.shouldFetchLocked(t, s.stamp.Host) {
+			continue
 		}
+		authority, now := odohAuthority(s.stamp.Host), e.opts.ODoHNow()
+		k := e.keys[authority]
+		if k == nil {
+			k = &odohTrust{}
+			e.keys[authority] = k
+		}
+		k.fetching, k.lastAttempt = true, now
+		t.keyTried[authority] = keyAttempt{at: now}
+		due = append(due, fetch{s, k, k.suspect, exitIdentity(d.Info())})
 	}
 	e.mu.Unlock()
 	var wg sync.WaitGroup
-	for _, s := range due {
+	for _, f := range due {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			c, cancel := context.WithTimeout(ctx, odohFetchTimeout)
 			defer cancel()
-			cfg, fetchedBy, err := e.fetchKey(c, t, d, s.stamp)
+			cfg, err := e.fetchKey(c, t, d, f.target)
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			if err != nil {
-				t.keyTried[s.stamp.Host] = keyAttempt{at: time.Now(), err: err}
+			now := e.opts.ODoHNow()
+			// Space the next fetch from completion, including time spent
+			// resolving the target or waiting for an unsuccessful request.
+			f.state.fetching, f.state.lastAttempt = false, now
+			if ctx.Err() != nil {
 				return
 			}
-			e.storeKeyLocked(s.stamp.Host, fetchedBy, cfg)
-			// Other tunnels may use it at once.
-			for _, x := range e.tunnels {
-				if x != t {
-					e.startFillLocked(x)
+			if err != nil {
+				authority := odohAuthority(f.target.stamp.Host)
+				attempt := t.keyTried[authority]
+				attempt.err = err
+				t.keyTried[authority] = attempt
+				return
+			}
+			rotated := false
+			if f.checking != nil && f.checking == f.state.suspect {
+				f.state.suspect = nil
+				if sameODoHKey(f.checking, cfg) {
+					return
 				}
+				// A direct fetch confirmed a change. Start a new round with
+				// this vote, and require an independent exit to confirm it.
+				rotated = true
+				f.state.trusted = [2]odohVote{}
+				f.state.pending = nil
+			}
+			changed, cooldown := e.observeKeyLocked(f.state, odohVote{f.exit, cfg, now})
+			if cooldown {
+				e.odohDisagreement(f.target)
+			}
+			if changed || rotated {
+				e.keysChangedLocked(true, t)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-// fetchKey gets a target's config and names the tunnel that saw the target. The
-// host is looked up over admitted DNSCrypt routes only, and TLS is verified in
-// full.
-func (e *Engine) fetchKey(ctx context.Context, t *tunnel, d model.TunnelDialer, target Stamp) (*odohConfig, string, error) {
+// fetchKey resolves the target over admitted DNSCrypt routes and verifies TLS.
+func (e *Engine) fetchKey(ctx context.Context, t *tunnel, d model.TunnelDialer, target *server) (*odohConfig, error) {
+	info := d.Info()
+	if info.Direct {
+		return nil, errDirectODoH
+	}
+	operator := normOperator(info.Operator)
+	if operator == "" || target.operator == "" || operator == target.operator {
+		return nil, errors.New("VPN and target operators must differ for a key fetch")
+	}
+	stamp := Stamp{Host: target.stamp.Host, Path: odohWellKnown}
+	hop, err := e.hop(ctx, t, d, stamp)
+	if err != nil {
+		return nil, networkResolutionError("resolver", err)
+	}
+	e.mu.Lock()
+	p := e.set.policy
+	e.mu.Unlock()
+	if err := p.allowsNetworks([]networkHop{vpnNetwork(info), hopNetwork("resolver", target, hop.addrs)}, false); err != nil {
+		return nil, err
+	}
 	var raw []byte
-	var fetchedBy string
-	var err error
 	if e.opts.ODoHConfigs != nil {
-		raw, err = e.opts.ODoHConfigs(ctx, target.Host)
+		raw, err = e.opts.ODoHConfigs(ctx, stamp.Host)
 	} else {
-		var hop httpsHop
-		// The stamp's path is the query path; keys live at a fixed one.
-		if hop, err = e.hop(ctx, t, d, Stamp{Host: target.Host, Path: odohWellKnown}); err == nil {
-			fetchedBy = d.Info().ID
-			raw, err = hop.get(ctx, d, e.opts.RootCAs)
-		}
+		raw, err = hop.get(ctx, d, e.opts.RootCAs)
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("fetch target key: %w", err)
+		return nil, fmt.Errorf("fetch target key: %w", err)
 	}
 	cfg, err := parseODoHConfigs(raw)
 	if err != nil {
-		return nil, "", fmt.Errorf("target key: %w", err)
+		return nil, fmt.Errorf("target key: %w", err)
 	}
-	return cfg, fetchedBy, nil
+	return cfg, nil
 }
 
-// odohStatusLocked explains, per tunnel, every ODoH target that cannot be used.
+// odohStatusLocked reports the key state of each ODoH target wanted on the tunnel.
 func (e *Engine) odohStatusLocked(t *tunnel) (out []model.RouteStatus) {
-	if e.odohReserveLocked() == 0 {
+	if e.set.odohReserve(t.info) == 0 {
 		return nil
 	}
-	add := func(name, operator, reason string) {
-		out = append(out, model.RouteStatus{
+	status := func(name, operator string) model.RouteStatus {
+		return model.RouteStatus{
 			RouteInfo: model.RouteInfo{TunnelID: t.info.ID, TunnelName: t.info.Name, VPNOperator: t.info.Operator,
 				Resolver: name, ResolverOperator: operator, Protocol: protoODoH},
-			State:  routeQuarantined,
-			Reason: reason,
-		})
+			State: routeQuarantined,
+		}
 	}
 	if e.opts.ODoHConfigs == nil && !slices.Contains(e.set.protocols, protoDNSCrypt) {
-		add("", "", `ODoH needs "dnscrypt" in protocols as well: without it no hostname can be resolved`)
-		return out
+		row := status("", "")
+		row.Reason = `ODoH needs "dnscrypt" in protocols as well: without it no hostname can be resolved`
+		return append(out, row)
 	}
+	now := e.opts.ODoHNow()
 	for _, s := range e.targetsLocked() {
-		host := s.stamp.Host
-		if e.usableKeyLocked(host, t.info.ID) != nil {
+		authority := odohAuthority(s.stamp.Host)
+		k := e.keys[authority]
+		row := status(s.name, s.operator)
+		if k.usable(now) != nil {
+			row.State = "trusted"
+			row.KeyConfirmedAt = k.trusted[1].fetched
+			row.KeyRefreshAt = k.trusted[0].fetched.Add(odohRefreshAfter)
+			row.KeyExpiresAt = k.trusted[0].fetched.Add(odohMaxAge)
+			out = append(out, row)
 			continue
 		}
 		reason := "waiting: target key not fetched yet (needs an admitted DNSCrypt route)"
 		switch {
-		case t.keyTried[host].err != nil:
-			reason = "waiting: " + t.keyTried[host].err.Error()
-		case slices.ContainsFunc(e.keys[host], func(k *odohKey) bool { return k.fetchedBy == t.info.ID && !k.rejected }):
-			reason = "waiting: the key was fetched on this tunnel, so another must use it first: " +
-				"available after the next rotation, or with a second scatter tunnel"
-		case len(e.keys[host]) > 0:
-			reason = "waiting: no current key from another tunnel (rejected by the target or too old)"
+		case k != nil && now.Before(k.cooldownUntil):
+			reason = "ODoH target key is untrusted after repeated disagreement between exits"
+		case t.keyTried[authority].err != nil:
+			reason = "waiting: " + t.keyTried[authority].err.Error()
+		case k != nil && len(k.pending) > 0:
+			reason = "waiting: target key needs a matching fetch from a distinct VPN exit"
+			if e.onlySameNetworkExitsLocked(k) {
+				reason += " (other exits are in the same network)"
+			}
+		case k != nil:
+			reason = "waiting: no current target key has agreement from two distinct VPN exits"
 		}
-		add(s.name, s.operator, reason)
+		row.Reason = reason
+		out = append(out, row)
 	}
 	return out
+}
+
+func (e *Engine) onlySameNetworkExitsLocked(k *odohTrust) bool {
+	sameNetwork := false
+	for _, t := range e.tunnels {
+		x := exitIdentity(t.info)
+		if e.set.odohReserve(t.info) == 0 || !x.valid() {
+			continue
+		}
+		if !k.observed(x) {
+			return false
+		}
+		sameNetwork = sameNetwork || slices.ContainsFunc(k.pending, func(v odohVote) bool {
+			return x.name != v.exit.name && x.addr != v.exit.addr && x.sameNetwork(v.exit)
+		})
+	}
+	return sameNetwork
 }

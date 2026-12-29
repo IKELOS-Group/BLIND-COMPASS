@@ -206,6 +206,8 @@ func sectionChanged(local, next *model.Config, v model.SecretVault, section stri
 		return !reflect.DeepEqual(local.Upstream, next.Upstream)
 	case "cache":
 		return local.Cache != next.Cache
+	case "dnssec":
+		return !reflect.DeepEqual(local.DNSSEC, next.DNSSEC)
 	case "vpn":
 		return !equalVPN(local.VPN, next.VPN, v)
 	case "archive":
@@ -1039,6 +1041,10 @@ func mergeSharedForPrimary(priCfg, localCfg, nextCfg *model.Config, v model.Secr
 	}
 	if sectionChanged(localNorm, nextNorm, v, "cache") {
 		priNext.Cache = nextNorm.Cache
+		sharedChanged = true
+	}
+	if sectionChanged(localNorm, nextNorm, v, "dnssec") {
+		priNext.DNSSEC = nextNorm.DNSSEC
 		sharedChanged = true
 	}
 	if sectionChanged(localNorm, nextNorm, v, "vpn") {

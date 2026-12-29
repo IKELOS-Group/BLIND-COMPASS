@@ -94,11 +94,13 @@ func readField(b []byte) (v, rest []byte, ok bool) {
 
 // ODoHTarget is a mock ODoH target (RFC 9230).
 type ODoHTarget struct {
-	handler  Handler
-	key      atomic.Pointer[odohKeyPair]
-	Queries  atomic.Int64
-	Fetches  atomic.Int64 // requests for the key document
-	Mismatch atomic.Bool  // answer 401 as after a key rotation
+	handler        Handler
+	key            atomic.Pointer[odohKeyPair]
+	Queries        atomic.Int64
+	Fetches        atomic.Int64 // requests for the key document
+	Mismatch       atomic.Bool  // answer 401 as after a key rotation
+	CorruptNext    atomic.Bool  // damage the next otherwise valid encrypted response
+	NonzeroPadding atomic.Bool  // send authenticated nonzero response padding
 }
 
 type odohKeyPair struct {
@@ -199,8 +201,15 @@ func (t *ODoHTarget) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "aead", http.StatusInternalServerError)
 		return
 	}
+	var padding []byte
+	if t.NonzeroPadding.Load() {
+		padding = []byte{0, 1, 0}
+	}
 	ct := a.Seal(nil, kdf.Expand(prk, []byte("odoh nonce"), aead.NonceSize()),
-		field(field(nil, answer), nil), field([]byte{2}, nonce))
+		field(field(nil, answer), padding), field([]byte{2}, nonce))
+	if t.CorruptNext.Swap(false) {
+		ct[len(ct)-1] ^= 1
+	}
 	w.Header().Set("Content-Type", odohType)
 	w.Write(field(field([]byte{2}, nonce), ct))
 }

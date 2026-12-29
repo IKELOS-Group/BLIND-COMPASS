@@ -24,12 +24,16 @@ import (
 // Handler answers one DNS query. network is "udp" or "tcp".
 type Handler func(network string, q *dns.Msg) *dns.Msg
 
-// StaticHandler answers every query with 192.0.2.1 and the AD bit set.
+// StaticHandler simulates a validating resolver with a fixed A record.
 func StaticHandler(_ string, q *dns.Msg) *dns.Msg {
 	r := new(dns.Msg)
 	r.SetReply(q)
-	r.AuthenticatedData = true
 	r.RecursionAvailable = true
+	if strings.EqualFold(q.Question[0].Name, "dnssec-failed.org.") {
+		r.Rcode = dns.RcodeServerFailure
+		return r
+	}
+	r.AuthenticatedData = true
 	if q.Question[0].Qtype == dns.TypeA {
 		r.Answer = []dns.RR{&dns.A{
 			Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
@@ -226,6 +230,9 @@ func (r *Resolver) handle(network string, msg []byte) []byte {
 		tc := new(dns.Msg)
 		tc.SetReply(q)
 		tc.Truncated = true
+		if f.ZeroTruncatedID {
+			tc.Id = 0
+		}
 		out = seal(tc)
 	}
 	if f.Mangle != nil {

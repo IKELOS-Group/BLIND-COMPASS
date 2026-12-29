@@ -246,3 +246,12 @@ test('client_name is normalized through URL, filter, click filter and chips', ()
   assert.equal(chip?.label, 'Client hostname: nas.lan')
   assert.equal(chip?.remove(clicked).clientName, '')
 })
+
+test('DNSSEC filters round-trip with extended error zero and the failing domains tab', () => {
+  const state = parseSearchURL('#/search?verdict=secure&ede=0&tab=top-bogus')
+  assert.equal(buildSearchHash(state), '#/search?verdict=secure&ede=0&tab=top-bogus')
+  assert.equal(buildArchiveFilter(state).verdict, 'secure')
+  assert.equal(buildArchiveFilter(state).ede, 0)
+  assert.equal(buildArchiveFilter(parseSearchURL('#/search?ede=65536')).ede, undefined)
+  assert.equal(buildArchiveFilter(parseSearchURL('#/search?verdict=unknown')).verdict, undefined)
+})

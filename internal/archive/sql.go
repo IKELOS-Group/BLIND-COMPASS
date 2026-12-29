@@ -1,7 +1,6 @@
 package archive
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -37,7 +36,12 @@ func createTable(table string, days int) string {
     answers Array(String),
     route String,
     ms Float32,
-    error String
+    error String,
+    verdict LowCardinality(String) DEFAULT '',
+    do Bool DEFAULT false,
+    cd Bool DEFAULT false,
+    ad Bool DEFAULT false,
+    ede Array(UInt16) DEFAULT []
 ) ENGINE = MergeTree
 PARTITION BY toDate(time)
 ORDER BY (time, node)
@@ -47,6 +51,14 @@ SETTINGS non_replicated_deduplication_window = 40000`, table, days)
 
 func addClientNameColumn(table string) string {
 	return "ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS client_name String DEFAULT '' AFTER client"
+}
+
+func addDNSSECColumns(table string) string {
+	return "ALTER TABLE " + table + ` ADD COLUMN IF NOT EXISTS verdict LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS do Bool DEFAULT false,
+    ADD COLUMN IF NOT EXISTS cd Bool DEFAULT false,
+    ADD COLUMN IF NOT EXISTS ad Bool DEFAULT false,
+    ADD COLUMN IF NOT EXISTS ede Array(UInt16) DEFAULT []`
 }
 
 func modifyTTL(table string, days int) string {
@@ -69,13 +81,16 @@ func statusSQL(table string) string {
 	return "SELECT " + statusColumns + " FROM " + table + " FORMAT JSON"
 }
 
-func searchSQL(table, where string) string {
-	return "SELECT time, node, event_id, client, client_name, view, listener, transport, name, type, rcode, source, rule, list, protection, answers, route, ms, error FROM " + table +
-		" WHERE " + where + " ORDER BY time DESC, node DESC, event_id DESC LIMIT {limit:UInt32} FORMAT JSON"
-}
-
-func searchLegacySQL(table, where string) string {
-	return "SELECT time, node, event_id, client, view, listener, transport, name, type, rcode, source, rule, list, protection, answers, route, ms, error FROM " + table +
+func searchSQL(table, where string, withClientName, withDNSSEC bool) string {
+	cols := "time, node, event_id, client"
+	if withClientName {
+		cols += ", client_name"
+	}
+	cols += ", view, listener, transport, name, type, rcode, source, rule, list, protection, answers, route, ms, error"
+	if withDNSSEC {
+		cols += ", verdict, do, cd, ad, ede"
+	}
+	return "SELECT " + cols + " FROM " + table +
 		" WHERE " + where + " ORDER BY time DESC, node DESC, event_id DESC LIMIT {limit:UInt32} FORMAT JSON"
 }
 
@@ -107,7 +122,11 @@ func seriesSQL(table, where, key string) string {
 		" WHERE " + where + " GROUP BY at, key ORDER BY at ASC, key ASC LIMIT {limit:UInt32} FORMAT JSON"
 }
 
-func overviewBucketsSQL(table, where string) string {
+func overviewBucketsSQL(table, where string, withDNSSEC bool) string {
+	verdicts := ""
+	if withDNSSEC {
+		verdicts = "\n    countIf(verdict = 'bogus') AS bogus,\n    countIf(verdict = 'secure') AS secure,"
+	}
 	return `SELECT toStartOfInterval(time, toIntervalSecond({step_seconds:UInt32}), 'UTC') AS at,
     count() AS total,
     countIf(source = 'blocked') AS blocked,
@@ -119,7 +138,7 @@ func overviewBucketsSQL(table, where string) string {
     countIf(source = 'rewrite') AS rewritten,
     countIf(source = 'upstream') AS upstream,
     countIf(source = 'failed') AS failed,
-    countIf(source = 'refused') AS refused,
+    countIf(source = 'refused') AS refused,` + verdicts + `
     sum(toFloat64(ms)) AS ms_sum FROM ` + table +
 		" WHERE " + where + " GROUP BY at ORDER BY at ASC FORMAT JSON"
 }
@@ -145,11 +164,6 @@ func clientGroupsLegacySQL(table, where string, withTimes bool) string {
 	}
 	return "SELECT " + cols + " FROM " + table + " WHERE " + where +
 		" GROUP BY client ORDER BY count DESC, client ASC LIMIT {limit:UInt32} FORMAT JSON"
-}
-
-func isMissingClientNameErr(err error) bool {
-	var target missingColumnError
-	return errors.As(err, &target)
 }
 
 func overviewDomainsSQL(table, where, key string) string {
@@ -216,6 +230,7 @@ func filterSQL(f Filter, name string, params url.Values) string {
 		{"client_name", f.ClientName, "client_name = {client_name:String}"},
 		{"client_cidr", f.ClientCIDR, "isIPAddressInRange(client, {client_cidr:String})"},
 		{"view", f.View, "view = {view:String}"},
+		{"verdict", f.Verdict, "verdict = {verdict:String}"},
 		{"rule", f.Rule, "rule = {rule:String}"},
 		{"list", f.List, "list = {list:String}"},
 		{"protection", f.Protection, "protection = {protection:String}"},
@@ -240,6 +255,10 @@ func filterSQL(f Filter, name string, params url.Values) string {
 			stringListParam(params, field.name, field.values)
 			clauses = append(clauses, field.clause)
 		}
+	}
+	if f.EDE != nil {
+		params.Set("param_ede", strconv.FormatUint(uint64(*f.EDE), 10))
+		clauses = append(clauses, "has(ede, {ede:UInt16})")
 	}
 	if name != "" {
 		stringParam(params, "name", name)

@@ -1,4 +1,5 @@
 import type { AssistantConfig } from './logic/assistant'
+import type { DNSSECOutcome, DNSSECTestResult } from './logic/dnssec'
 import { apiPath, type NodeSelection } from './logic/pair'
 
 export type { NodeSelection } from './logic/pair'
@@ -70,9 +71,10 @@ export interface Config {
   blocking: { disabled: boolean; mode: string; ttl: number; refresh_interval: string }
   vpn: { mode: string; min_interval: string; max_interval: string; drain_grace: string; scatter_tunnels: number; profiles: Profile[] | null; mullvad: Mullvad | null }
   upstream: {
-    hops: string; protocols: string[]; pool_size: number; max_rtt_ms: number; retry_after: string; require_dnssec: boolean
+    hops: string; protocols: string[]; odoh_share?: number; pool_size: number; max_rtt_ms: number; backup_max_rtt_ms: number; retry_after: string
     require_distinct_jurisdictions: boolean; exclude_operators: string[] | null; resolvers: Stamp[] | null; relays: Stamp[] | null; exclusive: boolean
   }
+  dnssec: { validate?: boolean; negative_trust_anchors?: string[]; trust_anchors?: string[] }
   cache: { disabled: boolean; max_entries: number; disable_optimistic: boolean; stale_max_age: string; stale_ttl: number; min_ttl: number; max_ttl: number }
   telemetry: { disable_history: boolean; ring_size: number; persist_queries: boolean; persist_path: string; retention_days: number }
   archive?: { enabled: boolean }
@@ -87,32 +89,32 @@ export interface Route {
   tunnel_id: string; tunnel_name: string; vpn_operator: string; relay: string; relay_operator: string; resolver: string
   resolver_operator: string; protocol: string; rtt_ms: number
 }
-export interface RouteStatus extends Route { state: string; reason?: string; ewma_ms: number; loss_percent: number; queries: number; failures: number }
+export interface RouteStatus extends Route { state: string; reason?: string; ewma_ms: number; loss_percent: number; queries: number; failures: number; dnssec: boolean }
 export interface Tunnel { id: string; name: string; operator: string; jurisdiction: string; state: string; endpoint: string; rtt_ms: number; in_flight: number; last_error?: string }
 export interface Egress { mode: string; healthy: boolean; direct_egress_allowed: boolean; next_rotation: string; rotations: number; tunnels: Tunnel[] }
 export interface Status {
   version: string; started_at: string; revision: number; active_revision: number; config_error?: string; direct_egress_allowed: boolean; persisting_queries: boolean
   listeners: (Listener & { running: boolean; error?: string })[]
 }
-export interface QueryEvent {
+export interface QueryEvent extends DNSSECOutcome {
   id: number; time: string; client: string; client_name?: string; view: string; listener: string; transport: string; name: string; type: string
   rcode: string; source: string; rule?: string; list?: string; protection?: string; answers?: string[]; route?: Route; ms: number; error?: string
 }
 
 export interface OverviewTotals {
   total: number; blocked: number; blocked_by_protections: number; blocked_by_lists_rules: number
-  cached: number; stale: number; authoritative: number; rewritten: number; upstream: number; failed: number; refused: number; avg_ms: number
+  secure?: number; bogus?: number; cached: number; stale: number; authoritative: number; rewritten: number; upstream: number; failed: number; refused: number; avg_ms: number
 }
 export interface OverviewBucket {
   at: string; total: number; blocked: number; blocked_by_protections: number
-  cached: number; authoritative: number; upstream: number; failed: number; avg_ms: number
+  cached: number; authoritative: number; upstream: number; failed: number; bogus?: number; avg_ms: number
 }
 export interface ClientGroup { client_name: string; client: string; address_count: number; count: number }
 export interface DomainGroup { key: string; count: number; list?: string; protection?: string; rule?: string; source_count?: number }
 export interface ResolverGroup { resolver: string; operator: string; count: number; avg_ms: number }
 export interface OverviewResult {
   from: string; to: string; step_seconds: number; retention_days: number
-  totals: OverviewTotals; series: OverviewBucket[]
+  totals: OverviewTotals; series: OverviewBucket[]; dnssec_available?: boolean
   top_clients: ClientGroup[]; top_lookups: DomainGroup[]; top_blocked: DomainGroup[]; top_resolvers: ResolverGroup[]
 }
 // ---- onboarding, diagnostics, support and backups (internal/model/release.go) ----
@@ -165,7 +167,7 @@ export interface DeviceVerifyResult {
   verified: boolean; observed_client?: string; observed_at?: string; lookups_seen: number; message: string; onboarding: OnboardingStatus
 }
 export interface HealthCheck { id: string; title: string; status: CheckStatus; summary: string; detail?: string; remediation?: string }
-export interface DiagnosticsReport { generated_at: string; overall: CheckStatus; checks: HealthCheck[] | null }
+export interface DiagnosticsReport { generated_at: string; overall: CheckStatus; checks: HealthCheck[] | null; dnssec?: DNSSECTestResult }
 export interface SupportReport {
   generated_at: string; product: string; version: string; filename: string; included: string[] | null; redacted: string[] | null
   diagnostics: DiagnosticsReport; text: string
@@ -228,6 +230,8 @@ export async function call<T>(method: string, path: string, o: Opts = {}): Promi
   }
   return data as T
 }
+
+export const testDNSSEC = () => call<DNSSECTestResult>('POST', '/diagnostics/dnssec')
 
 export const describe = (e: unknown) =>
   e instanceof APIError ? [e.message, ...e.fields.map((f) => `${f.path}: ${f.message}`)].join('\n') : String(e)

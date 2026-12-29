@@ -18,10 +18,20 @@ import (
 
 const (
 	resolveTimeout = 5 * time.Second
+	// bogusTTL is how long a rejected answer is remembered.
+	bogusTTL       = 30 * time.Second
 	refreshWorkers = 4
 )
 
 var ErrInvalidResponse = errors.New("invalid upstream DNS response")
+
+// ErrBusy reports that too many lookups are already waiting on the upstream.
+var ErrBusy = errors.New("too many lookups in flight")
+
+var errFlightAbandoned = errors.New("cache lookup abandoned")
+
+// maxFlights bounds the lookups that clients can have under way at once.
+const maxFlights = 1024
 
 type Resolver func(context.Context, *dns.Msg) (*dns.Msg, model.RouteInfo, error)
 
@@ -56,6 +66,8 @@ type entry struct {
 	msg     *dns.Msg
 	stored  time.Time
 	expires time.Time
+
+	validation model.Validation
 }
 
 type flight struct {
@@ -63,6 +75,13 @@ type flight struct {
 	msg   *dns.Msg
 	route model.RouteInfo
 	err   error
+
+	validation model.Validation
+
+	// waiters and cancel, guarded by the shard, stop a lookup that nobody is
+	// waiting for. A background refresh has no cancel: it runs on its own.
+	waiters int
+	cancel  context.CancelFunc
 }
 
 type task struct {
@@ -74,6 +93,8 @@ type task struct {
 	resolve Resolver
 	queued  time.Time
 	stale   *entry
+	// ctx, if set, replaces the cache's own context for this lookup.
+	ctx context.Context
 }
 
 type shard struct {
@@ -98,6 +119,9 @@ type Cache struct {
 
 	hits, stale, misses atomic.Uint64
 	entries             atomic.Int64
+
+	maxFlights int32
+	inflight   atomic.Int32
 }
 
 // New starts a bounded pool for refreshes. Resolve can supply a resolver from
@@ -120,6 +144,7 @@ func New(cfg model.CacheConfig, refresh Resolver) *Cache {
 	c := &Cache{
 		config: cfg, resolve: refresh, seed: maphash.MakeSeed(),
 		shards: make([]shard, n), queue: make(chan task, 64),
+		maxFlights: maxFlights,
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	for i := range c.shards {
@@ -152,6 +177,10 @@ func (c *Cache) remove(s *shard, element *list.Element) {
 }
 
 func (c *Cache) usable(e *entry, now time.Time) bool {
+	// Verified data is never served past the expiry of its signatures.
+	if until := e.validation.Expires; !until.IsZero() && !now.Before(until) {
+		return false
+	}
 	return now.Before(e.expires) || (e.msg.Rcode != dns.RcodeServerFailure &&
 		now.Sub(e.expires) <= time.Duration(c.config.StaleMaxAge))
 }
@@ -188,6 +217,26 @@ func (c *Cache) lookup(s *shard, view namespace, now time.Time) (*entry, State) 
 // Resolve returns a cached response or coalesces identical misses in the view.
 // The callback owns its query copy and must return when its context is done.
 func (c *Cache) Resolve(ctx context.Context, view string, q *dns.Msg, override ...Resolver) (*dns.Msg, model.RouteInfo, State, error) {
+	var validation model.Validation
+	return c.resolveCached(ctx, view, q, &validation, override...)
+}
+
+// ResolveValidated is Resolve that also returns the response's validation.
+func (c *Cache) ResolveValidated(ctx context.Context, view string, q *dns.Msg, override ...Resolver) (*dns.Msg, model.RouteInfo, model.Validation, State, error) {
+	var validation model.Validation
+	msg, route, state, err := c.resolveCached(ctx, view, q, &validation, override...)
+	return msg, route, validation, state, err
+}
+
+func (c *Cache) resolveCached(ctx context.Context, view string, q *dns.Msg, validation *model.Validation, override ...Resolver) (*dns.Msg, model.RouteInfo, State, error) {
+	msg, route, state, err := c.resolveOnce(ctx, view, q, validation, override...)
+	if err == errFlightAbandoned {
+		return c.resolveOnce(ctx, view, q, validation, override...)
+	}
+	return msg, route, state, err
+}
+
+func (c *Cache) resolveOnce(ctx context.Context, view string, q *dns.Msg, validation *model.Validation, override ...Resolver) (*dns.Msg, model.RouteInfo, State, error) {
 	var route model.RouteInfo
 	if q == nil || len(q.Question) != 1 {
 		return nil, route, Miss, ErrInvalidResponse
@@ -216,7 +265,7 @@ func (c *Cache) Resolve(ctx context.Context, view string, q *dns.Msg, override .
 		if state == Stale {
 			if resolve != nil && s.flights[e.key] == nil {
 				f := &flight{done: make(chan struct{})}
-				job := task{s, e.key, k, f, q.Copy(), resolve, now, e}
+				job := task{s, e.key, k, f, q.Copy(), resolve, now, e, nil}
 				select {
 				case c.queue <- job:
 					s.flights[e.key] = f
@@ -228,6 +277,7 @@ func (c *Cache) Resolve(ctx context.Context, view string, q *dns.Msg, override .
 		}
 		s.mu.Unlock()
 		c.life.RUnlock()
+		*validation = e.validation
 		if state == Stale {
 			return c.staleReply(e, q), route, Stale, nil
 		}
@@ -240,11 +290,23 @@ func (c *Cache) Resolve(ctx context.Context, view string, q *dns.Msg, override .
 
 	c.misses.Add(1)
 	f := s.flights[k]
+	busy := false
 	if f == nil && resolve != nil && ctx.Err() == nil {
-		f = &flight{done: make(chan struct{})}
-		s.flights[k] = f
-		job := task{s, k, k, f, q.Copy(), resolve, time.Time{}, e}
-		c.wg.Go(func() { c.run(job) })
+		if busy = c.inflight.Load() >= c.maxFlights; !busy {
+			c.inflight.Add(1)
+			fctx, cancel := context.WithCancel(c.ctx)
+			f = &flight{done: make(chan struct{}), cancel: cancel}
+			s.flights[k] = f
+			job := task{s, k, k, f, q.Copy(), resolve, time.Time{}, e, fctx}
+			c.wg.Go(func() {
+				defer c.inflight.Add(-1)
+				defer cancel()
+				c.run(job)
+			})
+		}
+	}
+	if f != nil {
+		f.waiters++
 	}
 	s.mu.Unlock()
 	c.life.RUnlock()
@@ -252,29 +314,73 @@ func (c *Cache) Resolve(ctx context.Context, view string, q *dns.Msg, override .
 	if f == nil {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && e != nil && c.usable(e, time.Now()) {
+				*validation = e.validation
 				return c.staleReply(e, q), route, Stale, nil
 			}
 			return nil, route, Miss, err
 		}
 		if e != nil && c.usable(e, time.Now()) {
+			*validation = e.validation
 			return c.staleReply(e, q), route, Stale, nil
+		}
+		if busy {
+			return nil, route, Miss, ErrBusy
 		}
 		return nil, route, Miss, model.ErrNoRoute
 	}
 	select {
 	case <-ctx.Done():
+		c.leave(s, k, f)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && e != nil && c.usable(e, time.Now()) {
+			*validation = e.validation
 			return c.staleReply(e, q), route, Stale, nil
 		}
 		return nil, route, Miss, ctx.Err()
 	case <-f.done:
-		if e != nil && c.usable(e, time.Now()) && (f.err != nil || f.msg.Rcode == dns.RcodeServerFailure) {
+		if f.err == errFlightAbandoned {
+			return nil, f.route, Miss, f.err
+		}
+		if e != nil && c.usable(e, time.Now()) && !rejected(f.validation) &&
+			(f.err != nil || f.msg.Rcode == dns.RcodeServerFailure) {
+			*validation = e.validation
 			return c.staleReply(e, q), f.route, Stale, nil
 		}
 		if f.err != nil {
 			return nil, f.route, Miss, f.err
 		}
+		*validation = f.validation
 		return reply(f.msg, q), f.route, Miss, nil
+	}
+}
+
+// leave records that a client stopped waiting for f, and abandons the lookup
+// when it was the last.
+func (c *Cache) leave(s *shard, k namespace, f *flight) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f.waiters--; f.waiters > 0 || f.cancel == nil {
+		return
+	}
+	if s.flights[k] == f {
+		s.abandon(k, f)
+	}
+}
+
+// abandon completes the current flight under the shard lock.
+func (s *shard) abandon(k namespace, f *flight) {
+	delete(s.flights, k)
+	if f.cancel != nil {
+		f.cancel()
+	}
+	f.err = errFlightAbandoned
+	close(f.done)
+}
+
+func (s *shard) abandonFlights(name string) {
+	for k, f := range s.flights {
+		if name == "" || k.name == name {
+			s.abandon(k, f)
+		}
 	}
 }
 
@@ -310,8 +416,13 @@ func (c *Cache) run(job task) {
 	// Keep the expected header and question even if the resolver mutates its copy.
 	expected := *job.query
 	expected.Question = append([]dns.Question(nil), job.query.Question...)
-	ctx, cancel := context.WithTimeout(c.ctx, resolveTimeout)
+	parent := c.ctx
+	if job.ctx != nil {
+		parent = job.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, resolveTimeout)
 	defer cancel()
+	ctx, validation := WithValidation(ctx)
 	msg, route, err := job.resolve(ctx, job.query)
 	if err == nil {
 		err = ctx.Err()
@@ -321,7 +432,7 @@ func (c *Cache) run(job task) {
 	}
 	var saved *entry
 	if err == nil && !c.config.Disabled {
-		saved = c.prepare(job.view, msg, time.Now())
+		saved = c.prepare(job.view, msg, *validation, time.Now())
 		if saved != nil {
 			msg = saved.msg
 		}
@@ -329,21 +440,23 @@ func (c *Cache) run(job task) {
 	s, f := job.shard, job.flight
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.flights[job.slot] == f {
-		delete(s.flights, job.slot)
-		if err == nil && !msg.Truncated && (msg.Rcode == dns.RcodeSuccess || msg.Rcode == dns.RcodeNameError) &&
-			job.stale != nil && (saved == nil || saved.key != job.stale.key) {
-			// A definitive refresh supersedes the stale value even when it
-			// cannot be cached. Leave any newer value installed by another flight.
-			if el := s.entries[job.stale.key]; el != nil && el.Value == job.stale {
-				c.remove(s, el)
-			}
-		}
-		if saved != nil {
-			c.store(s, job, saved)
+	if s.flights[job.slot] != f {
+		return // The flight was already completed by abandonment.
+	}
+	delete(s.flights, job.slot)
+	if err == nil && !msg.Truncated && (msg.Rcode == dns.RcodeSuccess || msg.Rcode == dns.RcodeNameError) &&
+		job.stale != nil && (saved == nil || saved.key != job.stale.key) {
+		// A definitive refresh supersedes the stale value even when it
+		// cannot be cached. Leave any newer value installed by another flight.
+		if el := s.entries[job.stale.key]; el != nil && el.Value == job.stale {
+			c.remove(s, el)
 		}
 	}
+	if saved != nil {
+		c.store(s, job, saved)
+	}
 	f.msg, f.route, f.err = msg, route, err
+	f.validation = *validation
 	close(f.done)
 }
 
@@ -352,7 +465,10 @@ func (c *Cache) worker() {
 		select {
 		case <-c.ctx.Done():
 			return
-		case job := <-c.queue:
+		case job, ok := <-c.queue:
+			if !ok {
+				return
+			}
 			jitter, err := rand.Int(rand.Reader, big.NewInt(451))
 			delay := 500 * time.Millisecond
 			if err == nil {
@@ -376,7 +492,14 @@ func (c *Cache) worker() {
 }
 
 func (c *Cache) store(s *shard, job task, e *entry) {
-	if e.msg.Rcode == dns.RcodeServerFailure {
+	if rejected(e.validation) {
+		// The failure replaces whatever would otherwise be served stale.
+		for _, k := range [...]namespace{shared(job.view), job.view} {
+			if el := s.entries[k]; el != nil {
+				c.remove(s, el)
+			}
+		}
+	} else if e.msg.Rcode == dns.RcodeServerFailure {
 		if !job.queued.IsZero() {
 			return
 		}
@@ -398,7 +521,7 @@ func (c *Cache) store(s *shard, job task, e *entry) {
 	c.entries.Add(1)
 }
 
-func (c *Cache) prepare(view namespace, msg *dns.Msg, now time.Time) *entry {
+func (c *Cache) prepare(view namespace, msg *dns.Msg, validation model.Validation, now time.Time) *entry {
 	if msg.Truncated {
 		return nil
 	}
@@ -406,8 +529,12 @@ func (c *Cache) prepare(view namespace, msg *dns.Msg, now time.Time) *entry {
 	case dns.RcodeServerFailure:
 		out := msg.Copy()
 		out.AuthenticatedData = false
-		updateTTLs(out, func(ttl uint32) uint32 { return min(ttl, 2) })
-		return &entry{view, out, now, now.Add(2 * time.Second)}
+		lifetime := 2 * time.Second
+		if rejected(validation) {
+			lifetime = bogusTTL
+		}
+		updateTTLs(out, func(ttl uint32) uint32 { return min(ttl, uint32(lifetime/time.Second)) })
+		return &entry{view, out, now, now.Add(lifetime), validation}
 	case dns.RcodeSuccess, dns.RcodeNameError:
 	default:
 		return nil
@@ -426,6 +553,9 @@ func (c *Cache) prepare(view namespace, msg *dns.Msg, now time.Time) *entry {
 		}
 	}
 	limit := c.config.MaxTTL
+	if !validation.Expires.IsZero() {
+		limit = min(limit, uint32(max(0, validation.Expires.Sub(now))/time.Second))
+	}
 	foundSOA := false
 	for _, rr := range out.Ns {
 		if soa, ok := rr.(*dns.SOA); ok && negative {
@@ -437,19 +567,25 @@ func (c *Cache) prepare(view namespace, msg *dns.Msg, now time.Time) *entry {
 	if negative && !foundSOA && (msg.Rcode == dns.RcodeNameError || len(out.Answer) == 0) {
 		return nil
 	}
+	// The floor would outlive what the zone signed (RRSIG original TTL).
+	floor := c.config.MinTTL
+	if validation.Verdict == model.VerdictSecure {
+		floor = 0
+	}
 	lifetime := limit
 	updateTTLs(out, func(ttl uint32) uint32 {
-		ttl = min(max(ttl, c.config.MinTTL), limit)
+		ttl = min(max(ttl, floor), limit)
 		lifetime = min(lifetime, ttl)
 		return ttl
 	})
 	if lifetime == 0 {
 		return nil
 	}
-	if msg.AuthenticatedData {
+	// Only locally validated secure answers are shared between views.
+	if validation.Verdict == model.VerdictSecure {
 		view = shared(view)
 	}
-	return &entry{view, out, now, now.Add(time.Duration(lifetime) * time.Second)}
+	return &entry{view, out, now, now.Add(time.Duration(lifetime) * time.Second), validation}
 }
 
 func updateTTLs(msg *dns.Msg, apply func(uint32) uint32) {
@@ -482,11 +618,7 @@ func (c *Cache) flush(s *shard, name string) {
 			c.remove(s, el)
 		}
 	}
-	for k := range s.flights {
-		if name == "" || k.name == name {
-			delete(s.flights, k)
-		}
-	}
+	s.abandonFlights(name)
 }
 
 func (c *Cache) Stats() Stats {
@@ -495,7 +627,19 @@ func (c *Cache) Stats() Stats {
 
 func (c *Cache) Close() {
 	c.life.Lock()
-	c.cancel()
+	if c.ctx.Err() == nil {
+		c.cancel()
+		for i := range c.shards {
+			s := &c.shards[i]
+			s.mu.Lock()
+			s.abandonFlights("")
+			s.mu.Unlock()
+		}
+		close(c.queue)
+		for range c.queue {
+			// Flights are already complete. Drop the queued tasks.
+		}
+	}
 	c.life.Unlock()
 	c.wg.Wait()
 }

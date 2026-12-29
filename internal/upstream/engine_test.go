@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/miekg/dns"
 
+	dnsserver "blind-compass/internal/dns"
+	"blind-compass/internal/dns/cache"
 	"blind-compass/internal/model"
 	"blind-compass/internal/upstream/upstreamtest"
 )
@@ -22,7 +25,7 @@ func TestDNSCryptThroughRelay(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			relay, res := startRelay(t, "alpha"), startResolver(t, "beta", es, nil)
 			d := newDialer("t1", "mullvad")
-			e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+			e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 			verify(t, e, d)
 
 			q := query("Example.COM", dns.TypeA)
@@ -30,7 +33,7 @@ func TestDNSCryptThroughRelay(t *testing.T) {
 			if r.Id != q.Id || r.Question[0].Name != "Example.COM." || len(r.Answer) != 1 || r.IsEdns0() != nil {
 				t.Fatalf("bad response: %v", r)
 			}
-			if ri.Relay != "relay-alpha" || ri.Resolver != "res-beta" || ri.Protocol != "dnscrypt" || ri.VPNOperator != "mullvad" {
+			if strings.TrimSuffix(ri.Relay, "-backup") != "relay-alpha" || strings.TrimSuffix(ri.Resolver, "-backup") != "res-beta" || ri.Protocol != "dnscrypt" || ri.VPNOperator != "mullvad" {
 				t.Fatalf("route %+v", ri)
 			}
 			for _, a := range d.dialled() {
@@ -38,8 +41,14 @@ func TestDNSCryptThroughRelay(t *testing.T) {
 					t.Fatalf("dialled %s, which skips the relay %s", a, relay.addr)
 				}
 			}
-			if got := routesIn(e, routeActive); len(got) != 1 || !got[0].DNSSEC || got[0].Queries != 1 {
-				t.Fatalf("status %+v", got)
+			var used int
+			for _, r := range routesIn(e, routeActive) {
+				if r.Queries > 0 && r.DNSSEC {
+					used++
+				}
+			}
+			if used != 1 {
+				t.Fatalf("status %+v", routesIn(e, routeActive))
 			}
 		})
 	}
@@ -62,7 +71,7 @@ func TestTruncationRetriesOverTCPThroughRelay(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			relay, res := startRelay(t, "alpha"), startResolver(t, "beta", es, big)
 			d := newDialer("t1", "mullvad")
-			e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+			e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 			verify(t, e, d)
 			r, _ := resolve(t, e, query("big.test", dns.TypeTXT))
 			if len(r.Answer) != 12 || r.Truncated {
@@ -80,17 +89,40 @@ func TestTruncationRetriesOverTCPThroughRelay(t *testing.T) {
 	}
 }
 
+type pipelineTestView struct{}
+
+func (pipelineTestView) Classify(string, netip.Addr) (model.ViewConfig, bool) {
+	return model.ViewConfig{Name: "test"}, true
+}
+
 func TestClientDataIsStripped(t *testing.T) {
 	var seen atomic.Pointer[dns.Msg]
+	var bogusCalls atomic.Int32
 	res := startResolver(t, "beta", 2, func(n string, q *dns.Msg) *dns.Msg {
-		if strings.EqualFold(q.Question[0].Name, "private.test.") {
+		r := upstreamtest.StaticHandler(n, q)
+		switch q.Question[0].Name {
+		case "private.test.":
 			seen.Store(q.Copy())
+			r.SetEdns0(4096, false).IsEdns0().Option = []dns.EDNS0{
+				&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0123456789abcdef"},
+				&dns.EDNS0_NSID{Code: dns.EDNS0NSID, Nsid: "abcd"},
+				&dns.EDNS0_PADDING{Padding: []byte{0, 0}},
+				&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{10, 2, 3, 0}},
+				&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeOther, ExtraText: "private resolver detail"},
+			}
+		case "bogus.example.":
+			bogusCalls.Add(1)
+			r = new(dns.Msg).SetRcode(q, dns.RcodeServerFailure).SetEdns0(4096, false)
+			r.IsEdns0().Option = []dns.EDNS0{
+				&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeDNSBogus, ExtraText: "bogus signature"},
+				&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeSignatureExpired, ExtraText: "expired signature"},
+			}
 		}
-		return upstreamtest.StaticHandler(n, q)
+		return r
 	})
 	relay := startRelay(t, "alpha")
 	d := newDialer("t1", "mullvad")
-	e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+	e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 	verify(t, e, d)
 
 	q := query("private.test", dns.TypeA)
@@ -110,11 +142,40 @@ func TestClientDataIsStripped(t *testing.T) {
 	if o := got.IsEdns0(); o == nil || len(o.Option) != 0 || !o.Do() || len(got.Extra) != 1 {
 		t.Fatalf("leaked extras: %v", got)
 	}
-	if o := r.IsEdns0(); o == nil || !o.Do() || r.Id != q.Id {
+	if o := r.IsEdns0(); o == nil || !o.Do() || r.Id != q.Id || len(o.Option) != 1 ||
+		!slices.Equal(model.EDECodes(r), []uint16{dns.ExtendedErrorCodeOther}) {
 		t.Fatalf("client view not restored: %v", r)
 	}
 	if len(q.IsEdns0().Option) != 3 {
 		t.Fatal("caller's query was modified")
+	}
+
+	c := cache.New(model.CacheConfig{}, nil)
+	t.Cleanup(c.Close)
+	p := dnsserver.NewPipeline(dnsserver.Components{Upstream: e, Cache: c, Classifier: pipelineTestView{}})
+	req := model.QueryRequest{Msg: query("bogus.example", dns.TypeA)}
+	req.Msg.SetEdns0(1232, true)
+	req.Msg.CheckingDisabled = true
+	upstreamCodes := []uint16{dns.ExtendedErrorCodeDNSBogus, dns.ExtendedErrorCodeSignatureExpired}
+	for _, want := range [][]uint16{upstreamCodes, append(slices.Clone(upstreamCodes), dns.ExtendedErrorCodeCachedError)} {
+		out, event := p.Handle(t.Context(), req)
+		if out.Rcode != dns.RcodeServerFailure || !slices.Equal(model.EDECodes(out), want) ||
+			!event.DO || !event.CD || event.AD || !slices.Equal(event.EDE, want) {
+			t.Fatalf("expected SERVFAIL with EDE %v, got %v and event %+v", want, out, event)
+		}
+		for _, opt := range out.IsEdns0().Option {
+			if ede, ok := opt.(*dns.EDNS0_EDE); !ok || ede.ExtraText != "" {
+				t.Fatalf("leaked EDNS option: %v", opt)
+			}
+		}
+	}
+	req.Msg.Extra = nil
+	out, event := p.Handle(t.Context(), req)
+	if out.Rcode != dns.RcodeServerFailure || out.IsEdns0() != nil || len(event.EDE) != 0 {
+		t.Fatalf("non-EDNS client got %v and event %+v", out, event)
+	}
+	if got := bogusCalls.Load(); got != 4 {
+		t.Fatalf("resolver got %d bogus lookups, want 4 (two routes for each DO setting)", got)
 	}
 }
 
@@ -132,7 +193,7 @@ func TestAdmissionRejects(t *testing.T) {
 		}},
 		{name: "rtt", want: "rtt", setup: func(_ mockRelay, r mockResolver, c *model.UpstreamConfig) {
 			r.SetFaults(upstreamtest.Faults{Delay: 150 * time.Millisecond})
-			c.MaxRTTMillis = 100
+			c.MaxRTTMillis, c.BackupMaxRTTMillis = 100, 100
 		}},
 		{name: "tampered response", want: "loss", setup: func(_ mockRelay, r mockResolver, _ *model.UpstreamConfig) {
 			r.SetFaults(upstreamtest.Faults{Mangle: func(b []byte) []byte { b[len(b)-1] ^= 1; return b }})
@@ -188,6 +249,77 @@ func TestAdmissionRejects(t *testing.T) {
 	}
 }
 
+func TestAdmissionBogusName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rcode int
+	}{
+		{name: "NXDOMAIN rejected", rcode: dns.RcodeNameError},
+		{name: "SERVFAIL admitted", rcode: dns.RcodeServerFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const bogusName = "bogus.example."
+			res := startResolver(t, "beta", 2, func(n string, q *dns.Msg) *dns.Msg {
+				if !q.AuthenticatedData || q.CheckingDisabled || q.IsEdns0().Do() {
+					t.Errorf("unexpected probe flags: %v", q)
+				}
+				if q.Question[0].Name == bogusName {
+					return new(dns.Msg).SetRcode(q, tc.rcode)
+				}
+				return upstreamtest.StaticHandler(n, q)
+			})
+			relay := startRelay(t, "alpha")
+			c := config([]mockRelay{relay}, []mockResolver{res})
+			d := newDialer("t1", "mullvad")
+			e := newEngine(t, d, Options{BogusName: bogusName}, c)
+			err := e.VerifyTunnel(t.Context(), d)
+			report, _ := e.RouteReport("t1")
+			if report.Lossy != 0 {
+				t.Fatalf("bogus reply counted as loss: %+v", report)
+			}
+			wantDNSSEC := tc.rcode == dns.RcodeServerFailure
+			if !wantDNSSEC {
+				if !errors.Is(err, model.ErrNoRoute) || report.NoDNSSEC != 1 ||
+					reasons(e) != "dnssec: bogus name was not rejected" {
+					t.Fatalf("expected DNSSEC rejection, got err=%v report=%+v reasons=%q", err, report, reasons(e))
+				}
+				return
+			}
+			got := routesIn(e, routeActive)
+			if err != nil || len(got) != 1 || !got[0].DNSSEC || got[0].LossPercent != 0 {
+				t.Fatalf("expected admission, got err=%v routes=%+v", err, got)
+			}
+		})
+	}
+}
+
+func TestAdmissionExcludesBogusRTT(t *testing.T) {
+	res := startResolver(t, "beta", 2, func(n string, q *dns.Msg) *dns.Msg {
+		name := q.Question[0].Name
+		switch {
+		case name == "dnssec-failed.org.":
+			time.Sleep(800 * time.Millisecond)
+		case strings.HasPrefix(name, "slow-"):
+			time.Sleep(600 * time.Millisecond)
+		}
+		return upstreamtest.StaticHandler(n, q)
+	})
+	relay := startRelay(t, "alpha")
+	c := config([]mockRelay{relay}, []mockResolver{res})
+	c.MaxRTTMillis = 250
+	c.RequireDNSSEC = true
+	d := newDialer("t1", "mullvad")
+	// The signed name and three fast probes put the median below the limit.
+	// Including the bogus lookup would average a fast probe and a slow probe.
+	e := newEngine(t, d, Options{
+		ProbeNames: []string{"fast-1.example", "fast-2.example", "fast-3.example", "slow-1.example", "slow-2.example", "slow-3.example"},
+	}, c)
+	verify(t, e, d)
+	if got := routesIn(e, routeActive); len(got) != 1 || got[0].RTTMillis > float64(c.MaxRTTMillis) {
+		t.Fatalf("unexpected routes: %+v", got)
+	}
+}
+
 func TestSerialRollbackRejected(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
 	cert := upstreamtest.CertOptions{Serial: 5, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
@@ -208,16 +340,20 @@ func TestSerialRollbackRejected(t *testing.T) {
 func TestCertificateRefreshedBeforeExpiry(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
 	d := newDialer("t1", "mullvad")
-	e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+	e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 	verify(t, e, d)
+	eventually(t, "idle", func() bool { return idle(e) })
 	e.mu.Lock()
-	r := e.tunnels["t1"].routes[0]
+	tun := e.tunnels["t1"]
+	r, set := tun.routes[0], e.set
 	e.mu.Unlock()
 	before := res.Certs.Load()
 	r.certMu.Lock()
 	r.refreshAt = time.Now()
 	r.certMu.Unlock()
-	resolve(t, e, query("a.test", dns.TypeA))
+	if _, err := e.send(t.Context(), tun, set, d, r, query("a.test", dns.TypeA)); err != nil {
+		t.Fatal(err)
+	}
 	if res.Certs.Load() != before+1 {
 		t.Fatalf("certificate fetches %d, want %d", res.Certs.Load(), before+1)
 	}
@@ -235,7 +371,16 @@ func TestRetryUsesDisjointOperators(t *testing.T) {
 	eventually(t, "a full pool", func() bool { return len(routesIn(e, routeActive)) == 4 })
 	// Keep the pool from refilling with the dead relay while we measure.
 	relays[0].SetFaults(upstreamtest.Faults{DropEvery: 1})
-	for range 16 {
+	e.mu.Lock()
+	for _, r := range e.tunnels["t1"].routes {
+		r.ewma = time.Hour
+		if r.relay.name == "relay-alpha" {
+			r.ewma = time.Nanosecond
+		}
+	}
+	e.mu.Unlock()
+	// Stop before health quarantine removes all disjoint backups on this tunnel.
+	for range 2 {
 		_, ri := resolve(t, e, query("a.test", dns.TypeA))
 		if ri.Relay != "relay-gamma" {
 			t.Fatalf("answered through the dead relay: %+v", ri)
@@ -247,7 +392,7 @@ func TestRetryUsesDisjointOperators(t *testing.T) {
 	first := mk("a", "b")
 	routes := []*route{first, mk("a", "d"), mk("c", "b"), mk("c", "d")}
 	for range 50 {
-		if got := backup(routes, first); got != routes[3] {
+		if got := another(routes, first); got != routes[3] {
 			t.Fatalf("backup %s is not operator-disjoint", got.key())
 		}
 	}
@@ -283,9 +428,10 @@ func TestPowerOfTwoPrefersFaster(t *testing.T) {
 
 func TestDeadTunnelIsReported(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
-	c := config([]mockRelay{relay}, []mockResolver{res})
+	c := pairedFixture(config([]mockRelay{relay}, []mockResolver{res}))
+	c.PoolSize = 2
 	c.RetryAfter = model.Duration(100 * time.Millisecond)
-	c.MaxRTTMillis = 80
+	c.MaxRTTMillis = 500
 	var failed atomic.Int64
 	d := newDialer("t1", "mullvad")
 	e := newEngine(t, d, Options{OnTunnelFailure: func(id string) {
@@ -294,17 +440,25 @@ func TestDeadTunnelIsReported(t *testing.T) {
 		}
 	}}, c)
 	verify(t, e, d)
+	eventually(t, "initial fill complete", func() bool { return idle(e) })
+	if report, ok := e.RouteReport(d.info.ID); !ok || report.Fault != "" {
+		t.Fatalf("tunnel not serving before outage: %+v", report)
+	}
 	relay.SetFaults(upstreamtest.Faults{DropEvery: 1})
 	for range 8 {
 		if _, _, err := e.Resolve(t.Context(), query("a.test", dns.TypeA)); !errors.Is(err, model.ErrNoRoute) {
 			t.Fatalf("err = %v", err)
 		}
 	}
+	eventually(t, "post-outage refill complete", func() bool { return idle(e) })
 	if failed.Load() != 1 {
 		t.Fatalf("reported %d times", failed.Load())
 	}
-	if len(routesIn(e, routeActive)) != 0 {
-		t.Fatal("failing route still active")
+	if len(routesIn(e, routeQuarantined)) == 0 {
+		t.Fatal("failing route was not quarantined")
+	}
+	if _, stranded := e.Status().Stranded[d.info.ID]; !stranded {
+		t.Fatal("dead tunnel still has a serving pair")
 	}
 }
 
@@ -318,8 +472,9 @@ func TestServfailIsAnAnswer(t *testing.T) {
 	})
 	relay := startRelay(t, "alpha")
 	d := newDialer("t1", "mullvad")
-	e := newEngine(t, d, Options{}, config([]mockRelay{relay}, []mockResolver{res}))
+	e := newEngine(t, d, Options{}, pairedFixture(config([]mockRelay{relay}, []mockResolver{res})))
 	verify(t, e, d)
+	eventually(t, "idle", func() bool { return idle(e) })
 	before := res.UDP.Load()
 	r, _ := resolve(t, e, query("broken.test", dns.TypeA))
 	if r.Rcode != dns.RcodeServerFailure || res.UDP.Load() != before+1 {
@@ -330,7 +485,7 @@ func TestServfailIsAnAnswer(t *testing.T) {
 func TestPolicyOnLiveEngine(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
 	d := newDialer("t1", "mullvad")
-	c := config([]mockRelay{relay}, []mockResolver{res})
+	c := pairedFixture(config([]mockRelay{relay}, []mockResolver{res}))
 	e := newEngine(t, d, Options{}, c)
 	verify(t, e, d)
 

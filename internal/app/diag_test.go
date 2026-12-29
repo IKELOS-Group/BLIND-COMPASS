@@ -18,11 +18,15 @@ import (
 
 	"github.com/miekg/dns"
 
+	"blind-compass/internal/dns/dnssec/dnssectest"
 	"blind-compass/internal/model"
 	"blind-compass/internal/upstream/upstreamtest"
 )
 
 func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
+	var probes atomic.Int64 // self-test questions, not the fetches to check them
+	tree := dnssectest.New()
+	tree.AddAdmissionRecords()
 	const host = "upstream.example.com"
 	ca, err := upstreamtest.NewCA()
 	if err != nil {
@@ -64,7 +68,25 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 			http.Error(w, name, http.StatusBadGateway)
 			return
 		}
-		out, _ := upstreamtest.StaticHandler("", q).Pack()
+		reply := tree.Handler(upstreamtest.StaticHandler)("", q)
+		switch name {
+		case "example.com.":
+			reply.SetEdns0(1232, false).IsEdns0().Option = []dns.EDNS0{
+				&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeOther, ExtraText: "resolver detail"},
+			}
+		case "internetsociety.org.", "sigok.verteiltesysteme.net.", "dnssec-failed.org.", "sigfail.verteiltesysteme.net.":
+			if q.Question[0].Qtype == dns.TypeA {
+				probes.Add(1)
+			}
+			if opt := q.IsEdns0(); opt == nil || q.CheckingDisabled && !opt.Do() {
+				t.Errorf("self-test sent unexpected DNS flags: %v", q)
+			}
+			if name == "dnssec-failed.org." {
+				reply = new(dns.Msg).SetRcode(q, dns.RcodeServerFailure).SetEdns0(1232, false)
+				reply.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeDNSBogus}}
+			}
+		}
+		out, _ := reply.Pack()
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.Write(out)
 	})
@@ -75,23 +97,25 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 	dir := t.TempDir()
 	a, err := New(Options{
 		DataDir: dir, ControlAddr: "127.0.0.1:0", SetupTokenWriter: io.Discard,
-		UpstreamRootCAs: ca.Pool(), UpstreamProbeNames: []string{"probe.example"}, UpstreamSignedName: "signed.example",
-		UpstreamMaintainInterval: time.Hour, CatalogRefreshInterval: -1, ListsRefreshInterval: -1,
+		UpstreamRootCAs: ca.Pool(), UpstreamLookupASN: upstreamtest.FixtureASN, UpstreamProbeNames: []string{"probe.example"}, UpstreamSignedName: dnssectest.SignedName,
+		UpstreamMaintainInterval: time.Hour, DNSSECPrewarmInterval: -1, CatalogRefreshInterval: -1, ListsRefreshInterval: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { a.Close() })
 	cfg := testConfig("127.0.0.1:0")
+	cfg.DNSSEC.TrustAnchors = []string{tree.Anchor()}
 	cfg.Views = append(cfg.Views, model.ViewConfig{Name: "other", Action: model.ViewAllow})
 	cfg.Zones = append(cfg.Zones, model.ZoneConfig{Name: "configured.example", Views: []string{"other"}, Policy: model.ZoneNXDomain})
 	cfg.Rules = []model.RuleConfig{{Rule: "||example.com^"}}
 	cfg.Upstream = model.UpstreamConfig{
-		Hops: model.TwoHop, Exclusive: true, PoolSize: 1, MaxRTTMillis: 800,
+		Hops: model.TwoHop, Exclusive: true, PoolSize: 2, MaxRTTMillis: 800,
 		Protocols: []string{"doh"}, RetryAfter: model.Duration(500 * time.Millisecond),
 		Resolvers: []model.HopStamp{{Name: "test-doh", Operator: "test-resolver",
 			Stamp: upstreamtest.DoHStamp(addr.Addr().String(), host, "/dns-query")}},
 	}
+	cfg.Upstream.Resolvers = append(cfg.Upstream.Resolvers, upstreamtest.AlternateOperator(cfg.Upstream.Resolvers[0]))
 	listsDir := filepath.Join(dir, "lists")
 	if err := os.WriteFile(filepath.Join(listsDir, "working.txt"), []byte("blocked.example\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -132,7 +156,7 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		trace, err := a.Trace(t.Context(), model.TraceRequest{})
+		trace, err := a.Trace(t.Context(), model.TraceRequest{DO: true, CD: true})
 		done <- result{trace, err}
 	}()
 	t.Cleanup(func() { close(release) })
@@ -148,7 +172,8 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 	select {
 	case got := <-done:
 		tr := got.trace
-		if got.err != nil || tr.Error != "" || tr.Name != "example.com." || tr.Type != "A" || len(tr.Answer) != 1 {
+		if got.err != nil || tr.Error != "" || tr.Name != "example.com." || tr.Type != "A" || len(tr.Answer) != 1 ||
+			!tr.DO || !tr.CD || !tr.AD || !slices.Equal(tr.EDE, []uint16{dns.ExtendedErrorCodeOther}) {
 			t.Fatalf("trace = %+v, %v", tr, got.err)
 		}
 		if len(tr.Hops) != 2 || tr.Hops[0].Kind != "vpn" || tr.Hops[1].Kind != "resolver" ||
@@ -167,6 +192,50 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 		t.Fatalf("trace changed diagnostic events: %+v", got)
 	}
 
+	// Prime the normal pipeline cache, then verify that the self-test still
+	// sends every probe and leaves the cache and query history alone.
+	seed := new(dns.Msg).SetQuestion("internetsociety.org.", dns.TypeA)
+	_, event := a.pipeline.Handle(t.Context(), model.QueryRequest{
+		Msg: seed, Listener: "dns", Client: netip.MustParseAddr("127.0.0.1"), Transport: "simulate",
+	})
+	if event.Verdict != model.VerdictInsecure || event.Route == nil {
+		t.Fatalf("could not prime the cache: %+v", event)
+	}
+	stats := a.CacheStats()
+	before = probes.Load()
+	check, err := a.TestDNSSEC(t.Context())
+	if err != nil || check.Status != "bad" || check.Leaked != 6 || len(check.Attempts) != 14 {
+		t.Fatalf("self-test: %+v, %v", check, err)
+	}
+	for _, attempt := range check.Attempts {
+		if attempt.Route == nil || strings.TrimSuffix(attempt.Route.Resolver, "-backup") != "test-doh" {
+			t.Fatalf("missing probe route: %+v", attempt)
+		}
+		if attempt.Name == "dnssec-failed.org" &&
+			(attempt.Rcode != "SERVFAIL" || attempt.AD || !slices.Equal(attempt.EDE, []uint16{dns.ExtendedErrorCodeDNSBogus})) {
+			t.Fatalf("missing validation outcome: %+v", attempt)
+		}
+	}
+	// The result is what a client would get. The mock sets AD on everything it
+	// answers, and under this test root none of it is secure.
+	for _, attempt := range check.Attempts {
+		if attempt.AD || attempt.Rcode == "NOERROR" && attempt.Verdict != model.VerdictInsecure {
+			t.Errorf("the self-test reported the upstream's word: %+v", attempt)
+		}
+	}
+	// A SERVFAIL is asked once more on the other route, so each of the
+	// dnssec-failed.org attempts costs two questions.
+	want := int64(len(check.Attempts))
+	for _, attempt := range check.Attempts {
+		if attempt.Name == "dnssec-failed.org" {
+			want++
+		}
+	}
+	if got := probes.Load() - before; got != want || a.CacheStats() != stats || len(a.Queries().Recent(10)) != 0 {
+		t.Fatalf("self-test sent %d probes, cache changed from %+v to %+v, queries %v",
+			got, stats, a.CacheStats(), a.Queries().Recent(10))
+	}
+
 	const client = "192.0.2.61"
 	lookup := func(name, transport string) *dns.Msg {
 		q := new(dns.Msg).SetQuestion(dns.Fqdn(name), dns.TypeA)
@@ -175,7 +244,7 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 		})
 		return r
 	}
-	secretNames := []string{"private-answer.example", "private-failed-one.example", "private-failed-two.example"}
+	secretNames := []string{"private-answer.example", "private-failed-one.example", "private-failed-two.example", "private-failed-three.example"}
 	if r := lookup(secretNames[0], "udp"); r == nil || r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
 		t.Fatalf("real lookup = %v", r)
 	}
@@ -184,13 +253,13 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 			t.Fatalf("real failed lookup = %v", r)
 		}
 	}
-	if failed.Load() < 3 {
+	if failed.Load() < 5 {
 		t.Fatalf("fake resolver saw %d failed attempts", failed.Load())
 	}
 	lookup("nas.home.arpa", "dot")
 	lookup("nas.home.arpa", "simulate")
-	if got := a.Status().LookupsPerMinute; got != 4 {
-		t.Fatalf("lookups/min = %f, want 4", got)
+	if got := a.Status().LookupsPerMinute; got != 5 {
+		t.Fatalf("lookups/min = %f, want 5", got)
 	}
 	var codes []string
 	for _, event := range a.Events(500) {
@@ -202,7 +271,7 @@ func TestAppTraceAndDiagnosticPrivacy(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"daemon/started", "config/applied", "lists/refreshed", "lists/failed", "route/admitted", "route/lost"} {
+	for _, want := range []string{"daemon/started", "config/applied", "lists/refreshed", "lists/failed", "route/admitted", "route/lost", "route/insufficient_disjoint_routes"} {
 		if !slices.Contains(codes, want) {
 			t.Errorf("missing %s in %v", want, codes)
 		}

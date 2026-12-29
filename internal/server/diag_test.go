@@ -106,6 +106,7 @@ func TestDiagnosticEndpoints(t *testing.T) {
 		{"POST", "/servers/preview", false, []string{"locations", "without", "unknown"}},
 		{"POST", "/servers/test", true, nil},
 		{"POST", "/trace", true, []string{"answer", "hops", "attempts"}},
+		{"POST", "/diagnostics/dnssec", true, []string{"attempts"}},
 		{"GET", "/upstream/history", false, []string{""}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

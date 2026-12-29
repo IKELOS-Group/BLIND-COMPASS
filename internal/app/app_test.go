@@ -31,6 +31,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"blind-compass/internal/dns/dnssec/dnssectest"
 	"blind-compass/internal/model"
 	"blind-compass/internal/store"
 	"blind-compass/internal/upstream/upstreamtest"
@@ -531,9 +532,12 @@ type recordingEgress struct{ model.Egress }
 func (recordingEgress) Acquire(context.Context) (model.EgressLease, error) {
 	return recordingEgress{}, nil
 }
+func (recordingEgress) AcquireTunnel(context.Context, string) (model.EgressLease, error) {
+	return recordingEgress{}, nil
+}
 func (recordingEgress) Release() {}
 func (recordingEgress) Info() model.TunnelInfo {
-	return model.TunnelInfo{ID: "test-tunnel", Name: "test-tunnel", Operator: "test-vpn"}
+	return model.TunnelInfo{ID: "test-tunnel", Name: "test-tunnel", Operator: "test-vpn", EndpointAddr: netip.MustParseAddr("192.0.2.254")}
 }
 func (recordingEgress) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	ap, err := netip.ParseAddrPort(address)
@@ -544,7 +548,10 @@ func (recordingEgress) DialContext(ctx context.Context, network, address string)
 }
 
 func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
-	for _, section := range []string{"zones", "filter", "views", "upstream", "vpn"} {
+	// Unsigned fixtures are provably insecure under this signed test root.
+	tree := dnssectest.New()
+	tree.AddAdmissionRecords()
+	for _, section := range []string{"zones", "filter", "views", "upstream", "vpn", "dnssec"} {
 		t.Run(section, func(t *testing.T) {
 			var mu sync.Mutex
 			var forwarded []string
@@ -568,7 +575,7 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 				mu.Lock()
 				forwarded = append(forwarded, q.Question[0].Name)
 				mu.Unlock()
-				out, _ := upstreamtest.StaticHandler("", q).Pack()
+				out, _ := tree.Handler(upstreamtest.StaticHandler)("", q).Pack()
 				w.Header().Set("Content-Type", "application/dns-message")
 				w.Write(out)
 			})
@@ -579,7 +586,8 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 			srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}, TLS: serverTLS}
 			srv.StartTLS()
 			t.Cleanup(srv.Close)
-			a, err := New(Options{DataDir: t.TempDir(), UpstreamRootCAs: ca.Pool()})
+			a, err := New(Options{DataDir: t.TempDir(), UpstreamRootCAs: ca.Pool(), UpstreamLookupASN: upstreamtest.FixtureASN, DNSSECPrewarmInterval: -1,
+				UpstreamSignedName: dnssectest.SignedName})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -587,11 +595,13 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 			a.engine.SetEgress(recordingEgress{})
 
 			good := testConfig("127.0.0.1:0")
+			good.DNSSEC.TrustAnchors = []string{tree.Anchor()}
 			good.Upstream = model.UpstreamConfig{
-				Hops: model.TwoHop, Exclusive: true, Protocols: []string{"doh"},
+				Hops: model.TwoHop, Exclusive: true, Protocols: []string{"doh"}, MaxRTTMillis: 1000,
 				Resolvers: []model.HopStamp{{Name: "test-doh", Operator: "test-resolver",
 					Stamp: upstreamtest.DoHStamp(srv.Listener.Addr().String(), host, "/dns-query")}},
 			}
+			good.Upstream.Resolvers = append(good.Upstream.Resolvers, upstreamtest.AlternateOperator(good.Upstream.Resolvers[0]))
 			good.Views = append(good.Views, model.ViewConfig{Name: "other", Action: model.ViewAllow})
 			// Give the engine a working route configuration to fall back to
 			// even if the initial revision cannot configure the upstream.
@@ -619,6 +629,8 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 					cfg.Upstream.Protocols = []string{"invalid-protocol"}
 				case "vpn":
 					cfg.VPN.Mode = "invalid-mode"
+				case "dnssec":
+					cfg.DNSSEC.TrustAnchors = []string{"invalid trust anchor"}
 				}
 			}
 
@@ -629,6 +641,9 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 			defer cancel()
 			if err := a.engine.VerifyTunnel(ctx, recordingEgress{}); err != nil {
 				t.Fatal(err)
+			}
+			if report, ok := a.engine.RouteReport(recordingEgress{}.Info().ID); !ok || report.Fault != "" {
+				t.Fatalf("tunnel not serving: %+v", report)
 			}
 			addr := a.ListenerAddr("dns", "udp").String()
 			check := func(name string, code int) {
@@ -663,11 +678,28 @@ func TestApp_ConfigFailuresDoNotLeakQueries(t *testing.T) {
 			}
 
 			a.applyRevision(good, 2, false)
+			if section == "dnssec" {
+				// Enabling the validator requires the tunnel's routes to be admitted again.
+				if err := a.engine.VerifyTunnel(ctx, recordingEgress{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			check("public.example.com", dns.RcodeSuccess)
+			validator := a.validator()
 			bad = good.Clone()
 			fault(bad, "new.example.com")
 			a.applyRevision(bad, 3, false)
-			check("secret.new.example.com", negativeCode)
+			if section == "dnssec" {
+				if validator == nil || a.validator() != validator || a.engine.Validator() != validator {
+					t.Error("failed revision did not retain the previous DNSSEC validator")
+				}
+				if st := a.Status(); !strings.Contains(st.ConfigError, "dnssec:") {
+					t.Errorf("missing DNSSEC error after reload: %s", st.ConfigError)
+				}
+				check("still-validated.example.com", dns.RcodeSuccess)
+			} else {
+				check("secret.new.example.com", negativeCode)
+			}
 			if section != "views" {
 				check("app.int.example.test", dns.RcodeSuccess)
 			}
@@ -787,10 +819,7 @@ func TestApp_ACMEControlStartsLocallyAndPromotesToTLS(t *testing.T) {
 }
 
 func TestApp_HAStartupFailureIsUnappliedAndRetriesOnRevision(t *testing.T) {
-	busy, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	busy := listenNonEphemeral(t)
 	defer busy.Close()
 	a, err := New(Options{DataDir: t.TempDir(), ControlAddr: "127.0.0.1:0", SetupTokenWriter: io.Discard})
 	if err != nil {

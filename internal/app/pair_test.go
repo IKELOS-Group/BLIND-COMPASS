@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -164,17 +166,32 @@ func decodeJSON[T any](t *testing.T, resp *http.Response, wantStatus int) T {
 	return out
 }
 
+// listenNonEphemeral binds a free loopback TCP port outside the OS ephemeral
+// range (32768-60999 on Linux) so concurrent :0 binds and outbound dials cannot
+// steal the port across a close-and-rebind.
+func listenNonEphemeral(t *testing.T) net.Listener {
+	t.Helper()
+	const base, span = 20000, 12000
+	start := rand.IntN(span)
+	for i := range span {
+		port := base + (start+i)%span
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			return ln
+		}
+	}
+	t.Fatal("no free non-ephemeral loopback port available")
+	return nil
+}
+
 func startPair(t *testing.T, primaryName, secondaryName string, customize func(*Options)) (primary, secondary *App, priClient, secClient *apiClient) {
 	t.Helper()
 	const token = "pair-integration-cluster-token-0123456789"
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	free := listenNonEphemeral(t)
 	haAddr := free.Addr().String()
-	free.Close()
+	defer free.Close()
 
-	makeApp := func(cfg *model.Config, doSetup bool) (*App, *apiClient) {
+	makeApp := func(cfg *model.Config, doSetup bool, beforeStart func()) (*App, *apiClient) {
 		var tokBuf bytes.Buffer
 		opts := Options{
 			DataDir:          t.TempDir(),
@@ -194,6 +211,9 @@ func startPair(t *testing.T, primaryName, secondaryName string, customize func(*
 		t.Cleanup(func() { _ = a.Close() })
 		if _, err := a.store.Apply(context.Background(), cfg, model.ApplyOptions{}); err != nil {
 			t.Fatal(err)
+		}
+		if beforeStart != nil {
+			beforeStart()
 		}
 		if err := a.Start(context.Background()); err != nil {
 			t.Fatal(err)
@@ -219,10 +239,10 @@ func startPair(t *testing.T, primaryName, secondaryName string, customize func(*
 		ListenAddress: haAddr,
 		Token:         token,
 	}
-	primary, priClient = makeApp(pc, true)
+	primary, priClient = makeApp(pc, true, func() { _ = free.Close() })
 	ca := primary.HAStatus().CAPEM
 	if ca == "" {
-		t.Fatal("primary did not expose CA PEM")
+		t.Fatalf("primary did not expose CA PEM (config_error=%q)", primary.Status().ConfigError)
 	}
 
 	sc := testConfig("127.0.0.1:0")
@@ -233,7 +253,7 @@ func startPair(t *testing.T, primaryName, secondaryName string, customize func(*
 		CAPEM:      ca,
 		Token:      token,
 	}
-	secondary, secClient = makeApp(sc, false)
+	secondary, secClient = makeApp(sc, false, nil)
 
 	waitFor(t, 5*time.Second, "pair connected and status exchanged", func() bool {
 		ps := primary.PairStatus()
@@ -917,16 +937,18 @@ func TestApp_HAReconfigureStatusExchangeNoDeadlock(t *testing.T) {
 	}
 }
 
-func TestApp_SecondaryForwardingActivationFailure(t *testing.T) {
-	_, secondary, _, secCli := startPair(t, "pri-actfail", "sec-actfail", nil)
+func TestApp_SecondaryRejectsInvalidUpstreamStamp(t *testing.T) {
+	primary, secondary, _, secCli := startPair(t, "pri-actfail", "sec-actfail", nil)
 
+	_, priRev, err := primary.store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, secRev, err := secondary.store.Load(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// An unparseable sdns:// stamp passes store validation (saves on Primary and
-	// replicates to Secondary), then fails upstream engine activation on Secondary.
 	resp := secCli.do(http.MethodPatch, "/api/v1/config/upstream", map[string]any{
 		"resolvers": []map[string]any{
 			{"name": "broken-resolver", "stamp": "sdns://not-valid-base64!!!", "operator": "test-op"},
@@ -935,21 +957,17 @@ func TestApp_SecondaryForwardingActivationFailure(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
-	if resp.StatusCode < 500 || resp.StatusCode >= 600 {
-		t.Fatalf("forwarded write with activation failure status = %d, want 5xx; body: %s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusUnprocessableEntity || !bytes.Contains(raw, []byte("upstream.resolvers[0].stamp")) {
+		t.Fatalf("forwarded write status = %d, want 422 with a stamp error; body: %s", resp.StatusCode, raw)
 	}
-	var eb struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &eb); err != nil {
-		t.Fatalf("decode error body: %v; raw=%s", err, raw)
-	}
-	st := secondary.Status()
-	if st.ConfigError == "" {
-		t.Fatalf("expected secondary config_error to be populated")
-	}
-	if !strings.Contains(eb.Error, "saved") || !strings.Contains(eb.Error, "activated") || !strings.Contains(eb.Error, st.ConfigError) {
-		t.Fatalf("error message %q must report saved + activation failure + config_error %q", eb.Error, st.ConfigError)
+	for _, node := range []struct {
+		name string
+		app  *App
+		rev  int64
+	}{{"Primary", primary, priRev}, {"Secondary", secondary, secRev}} {
+		if _, got, err := node.app.store.Load(t.Context()); err != nil || got != node.rev {
+			t.Errorf("%s revision = %d, error = %v, want unchanged revision %d", node.name, got, err, node.rev)
+		}
 	}
 }
 

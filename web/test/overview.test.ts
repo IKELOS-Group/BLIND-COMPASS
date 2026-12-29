@@ -36,7 +36,7 @@ test('totals add up across every source and empty input has no mean', () => {
   const { totals, series } = buildOverviewFromEvents(events)
   assert.deepEqual(totals, {
     total: 10, blocked: 3, blocked_by_protections: 1, blocked_by_lists_rules: 2, cached: 2, stale: 1,
-    authoritative: 1, rewritten: 1, upstream: 1, failed: 1, refused: 1, avg_ms: 6.9,
+    authoritative: 1, rewritten: 1, upstream: 1, failed: 1, refused: 1, secure: 0, bogus: 0, avg_ms: 6.9,
   })
   assert.equal(totals.blocked, totals.blocked_by_protections + totals.blocked_by_lists_rules)
   assert.equal(series.length, 1)
@@ -216,4 +216,16 @@ test('percent never shows a real share as zero', () => {
   assert.equal(percent(1, 10_000), '<0.1%')
   assert.equal(percent(1, 30), '3.3%')
   assert.equal(percent(2, 3), '67%')
+})
+
+test('counts local DNSSEC verdicts independently of lookup sources', () => {
+  const { totals, series } = buildOverviewFromEvents([
+    event({ verdict: 'secure', source: 'cache' }),
+    event({ verdict: 'bogus', source: 'upstream' }),
+    event({ source: 'failed', ad: true, ede: [6] }),
+  ])
+  assert.equal(totals.secure, 1)
+  assert.equal(totals.bogus, 1)
+  assert.equal(series[0].bogus, 1)
+  assert.equal(totals.failed, 1)
 })

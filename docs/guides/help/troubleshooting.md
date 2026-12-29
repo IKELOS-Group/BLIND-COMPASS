@@ -47,12 +47,49 @@ sudo ss -lntup 'sport = :8053'
 
 ## Outside lookups return `SERVFAIL` (local names work)
 
-This is the **fail-closed kill switch** working as designed when no verified VPN **Tunnel** and 3-hop **Route** are ready.
+This is usually the **fail-closed kill switch** working as designed when no verified VPN **Tunnel** and eligible routes are ready, or **local DNSSEC validation** rejecting a broken or forged response.
 1. Open **VPN & Routes** (or run `blind-compassctl status`).
 2. Check for fault codes in [Connection diagnostics](../vpn/diagnostics.md):
    - `no_reply` -> check peer public key, IP:port endpoint, private key, and outbound UDP firewall rules.
-   - `slow_routes` -> Check [the fastest route and your latency limit](../vpn/diagnostics.md#tune-the-latency-limit). Compare the measured median in **Events** with your configured limit.
+   - `slow_routes` -> check [the fastest route and your latency limits](../vpn/diagnostics.md#tune-the-latency-limits). Compare the measured median in **Events** with `max_rtt_ms` (default `90` ms) and `backup_max_rtt_ms` (default `600` ms).
    - `few_operators` -> hop policy (`exclude_operators` or `require_distinct_jurisdictions`) left no valid `VPN -> Relay -> Resolver` triple.
+   - `insufficient_disjoint_routes` -> no second route with different operators was found (see below).
+   - `vpn_network_unknown` / `vpn_network_overlap` -> your VPN endpoint’s ASN is missing from the built-in table or overlaps every eligible route’s ASN or subnet.
+
+## A site fails with `SERVFAIL` because its DNSSEC is broken
+
+When local DNSSEC validation is on (the default), a website with expired, missing, or invalid DNSSEC signatures returns `SERVFAIL` instead of an unverified address. Stale cached answers never replace a bogus verdict.
+
+1. **Check the verdict:** Open **Queries** (or **Search** if the **Lookup Archive** is enabled) and look for the **DNSSEC bogus** badge and Extended DNS Error (for example `7: signature expired`, `9: DNSKEY missing`, or `10: RRSIGs missing`).
+2. **Confirm with Trace:** On **VPN & Routes**, click **Trace** and look up the domain name. Trace shows the validated chain of trust, where validation ended, and any retry on a second route with different operators. If both routes return `bogus` for the same reason, the problem is most likely on the website’s own DNS servers rather than your route.
+3. **Rule out a general validation problem:** Run the **DNSSEC** self-test (see below). If signed test domains resolve and broken test domains return `SERVFAIL`, validation is working normally.
+4. **Temporary escape hatch (Negative trust anchor):** If you still need to reach that domain while its owner fixes DNSSEC, an administrator can add it under **System → Cache & logging → DNSSEC → Negative trust anchors** (YAML: `dnssec.negative_trust_anchors`).
+   - **Risk:** Nothing at or below a negative trust anchor is validated, so tampered or spoofed DNS answers for that domain will be accepted. Use the narrowest domain name possible and remove it once the site fixes its signatures. (The DNS root `.` cannot be added; use `dnssec.validate: false` only if you understand the risk of turning off validation everywhere.)
+
+## No tunnel serves because no backup route was found
+
+A tunnel starts serving only once it has **one primary route** within `upstream.max_rtt_ms` (default `90` ms) **and one route run by different operators** (which may be a slower **Backup Route** within `upstream.backup_max_rtt_ms`, default `600` ms).
+
+1. **Check the Routes page:** Open **VPN & Routes** and check the fault banner and route states:
+   - **Routes** marked **Backup** are within `backup_max_rtt_ms` but slower than `max_rtt_ms`.
+   - `exit: the disjoint route is a backup, so a retry there is slower.` means the tunnel is serving, with a backup providing operator separation.
+   - `exit: serving from backup route only.` means every primary route failed and backups are answering as a last resort while replacements are found.
+   - Quarantined routes show their reason: for example `bogus_data` (returned data that failed DNSSEC validation 3 times in 10 minutes), `dnssec_material` (`cannot carry DNSSEC answers larger than 1232 bytes`), `network_unknown`, or `network_overlap`.
+   - `insufficient_disjoint_routes` means the tunnel has no pair of routes with completely different operators.
+   - `vpn_network_unknown` means the VPN endpoint’s IP address was not found in the built-in `iptoasn.com` table. Try another VPN exit.
+   - `vpn_network_overlap` means the VPN endpoint shares an ASN or `/24` (IPv6 `/48`) subnet with every otherwise eligible route. Try another VPN city or provider.
+2. **Adjust latency limits if needed:** Under **VPN & Routes → Settings**, raise **Backup latency limit** (`backup_max_rtt_ms`, default `600` ms) to let slower backup routes satisfy the second-route requirement, or raise **Latency limit** (`max_rtt_ms`, default `90` ms) if all routes are slightly above it. Both settings accept up to `30000` ms; `backup_max_rtt_ms` must be at least `max_rtt_ms`.
+3. **Check hop filters:** If you set **Excluded operators**, **Distinct jurisdictions per hop**, or **Use only my stamps**, relaxing them may restore an independent second route. Also ensure **Routes per tunnel** (`pool_size`) is at least `2`.
+
+## Running the DNSSEC self-test
+
+Open **System → Diagnostics & support** and click **Test DNSSEC** in the **DNSSEC** card (API: `POST /api/v1/diagnostics/dnssec`, `apply` scope).
+
+- It queries known signed names (`internetsociety.org`, `sigok.verteiltesysteme.net`, expecting `NOERROR`) and deliberately broken names (`dnssec-failed.org`, `sigfail.verteiltesysteme.net`, expecting `SERVFAIL`, 6 attempts each).
+- A status of **Working** means signed names resolved and **0** bogus attempts leaked.
+- **Problem** means a broken name resolved or a signed name returned an unexpected response; the table lists any route that leaked.
+- **Incomplete** or **Could not run** means some or all lookups received no upstream reply—check that a tunnel is up and routes are usable, then test again.
+- If you see a conflict message, another trace or the health checks’ cached run is still in progress; wait a few seconds and retry.
 
 ## Cannot pull `ghcr.io/ikelos-group/blind-compass`
 
@@ -76,6 +113,6 @@ Alternatively, run `docker compose build && docker compose up -d --pull never`.
 - Check **IPv6 DNS** (router RDNSS / DHCPv6) — devices may prefer an IPv6 DNS server over IPv4 Blind Compass.
 - Check browser/OS encrypted DNS overrides: Windows DoH, Android **Private DNS**, macOS/iOS **iCloud Private Relay**, and browser built-in Secure DNS.
 
-## Relayed answers larger than ~4 KB fail
+## Large answers and route admission
 
-This is a known current limit. Most ordinary DNS responses are well under 4 KB.
+Each route is tested with an 8-probe burst that includes the root `DNSKEY` set (larger than 1232 bytes). Routes that cannot carry large DNSSEC answers are quarantined as `dnssec_material` (`cannot carry DNSSEC answers larger than 1232 bytes`). For ordinary lookups, relayed answers larger than about 4 KB can still hit transport limits.

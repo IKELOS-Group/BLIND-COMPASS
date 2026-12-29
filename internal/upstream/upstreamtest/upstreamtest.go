@@ -10,8 +10,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
+
+	"blind-compass/internal/model"
 )
 
 // DialFunc opens the onward connection of a relay.
@@ -22,6 +25,9 @@ type Faults struct {
 	Delay time.Duration
 	// DropEvery drops every Nth DNSCrypt query (1 drops all of them).
 	DropEvery int
+	// ZeroTruncatedID clears the ID of a DNSCrypt resolver's truncated UDP
+	// stub, as some real resolvers do.
+	ZeroTruncatedID bool
 	// Mangle rewrites a reply before it is sent.
 	Mangle func([]byte) []byte
 }
@@ -192,4 +198,22 @@ func writeFrame(w io.Writer, b []byte) error {
 	}
 	_, err := w.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(b))), b...))
 	return err
+}
+
+// FixtureASN assigns each IPv4 fixture address its own ASN.
+func FixtureASN(addr netip.Addr) (uint32, bool) {
+	if !addr.Is4() {
+		return 0, false
+	}
+	a := addr.As4()
+	asn := binary.BigEndian.Uint32(a[:])
+	return asn, asn != 0
+}
+
+// AlternateOperator represents a separate logical operator at the same mock
+// listener in tests that need both routes to exercise the same wire fixture.
+func AlternateOperator(h model.HopStamp) model.HopStamp {
+	h.Name += "-backup"
+	h.Operator += "-backup"
+	return h
 }

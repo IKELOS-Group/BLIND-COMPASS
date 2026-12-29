@@ -1,18 +1,19 @@
 import { useMemo, useState } from 'preact/hooks'
 import { call, type Protections } from '../../api'
+import { DnssecDetail } from '../../dnssec'
 import { protectionName } from '../../logic/blocking'
 import { buildViewPresets, compareSimResults, matchView, parseRrLine, type SimResult } from '../../logic/cidr'
-import { ErrorNote, Field, Select, Text, useAction, useFeed } from '../../ui'
+import { Check, ErrorNote, Field, Select, Text, useAction, useFeed } from '../../ui'
 import type { DnsDraft } from '../dnsdraft'
 import { pillClass } from './pills'
 
-const types = ['A', 'AAAA', 'CNAME', 'PTR', 'TXT', 'MX', 'SRV', 'NS', 'CAA', 'SOA', 'HTTPS', 'SVCB']
+const types = ['A', 'AAAA', 'CNAME', 'PTR', 'TXT', 'MX', 'SRV', 'NS', 'CAA', 'SOA', 'HTTPS', 'SVCB', 'DS', 'DNSKEY', 'RRSIG']
 const modes = [['single', 'Single lookup'], ['compare', 'Compare 2 clients']] as const
 const formats = [['structured', 'Structured'], ['raw', 'Raw BIND']] as const
 const toggleClass = (pressed: boolean) => `${pillClass} touch min-h-7 hover:border-accent ${pressed ? 'border-accent bg-accent/15 text-accent' : 'border-line bg-elevated text-muted'}`
 
 interface Client { client: string; listener: string }
-interface Form { name: string; type: string; clients: Client[] }
+interface Form { name: string; type: string; do: boolean; cd: boolean; clients: Client[] }
 
 function defaults(d: DnsDraft, presets: ReturnType<typeof buildViewPresets>): Form {
   const zone = d.savedConfig?.zones.find((z) => z.records?.length)
@@ -25,6 +26,8 @@ function defaults(d: DnsDraft, presets: ReturnType<typeof buildViewPresets>): Fo
   return {
     name: record ? fqdn || '.' : 'example.com',
     type: record?.type.toUpperCase() || 'A',
+    do: false,
+    cd: false,
     clients: ['192.0.2.10', '198.51.100.10'].map((fallback, i) => ({
       client: reachable[i]?.clientIp ?? fallback,
       listener: reachable[i]?.listener ?? '',
@@ -69,6 +72,9 @@ function Resolution({ result: r, client }: { result: SimResult; client: string }
           <div class="text-muted font-mono">{event.ms.toFixed(1)} ms</div>
         </li>
       </ol>
+      <div class="mt-3">
+        <DnssecDetail outcome={event} />
+      </div>
       <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
         <h4 class="text-muted text-xs">{r.answer.length} answer · {r.authority.length} authority</h4>
         <div class="flex flex-wrap gap-1" role="group" aria-label={`${client} record format`}>
@@ -158,7 +164,7 @@ export function QuerySimulator({ d }: { d: DnsDraft }) {
           setEdited(form)
           setResults([])
           void a.run(async () => setResults(await Promise.all(clients.map(({ client, listener }) =>
-            call<SimResult>('POST', '/simulate', { body: { name: form.name.trim(), type: form.type, client: client.trim(), listener } }),
+            call<SimResult>('POST', '/simulate', { body: { name: form.name.trim(), type: form.type, client: client.trim(), listener, do: form.do, cd: form.cd } }),
           ))))
         }}
       >
@@ -180,6 +186,13 @@ export function QuerySimulator({ d }: { d: DnsDraft }) {
               {a.busy ? 'Resolving…' : mode === 'single' ? 'Simulate' : 'Compare'}
             </button>
           </div>
+          <details>
+            <summary class="touch text-muted cursor-pointer text-xs">Advanced</summary>
+            <div class="flex flex-wrap gap-x-4">
+              <Check label="Request DNSSEC records (DO)" value={form.do} onChange={(value) => edit({ do: value })} />
+              <Check label="Disable checking (CD)" value={form.cd} onChange={(cd) => edit({ cd })} />
+            </div>
+          </details>
           <ErrorNote error={a.error} />
           {comparison && (
             <p role="status" class={`rounded-md border px-3.5 py-2 text-xs font-medium ${comparison.sameAnswer ? 'border-ok/35 bg-ok/10 text-ok' : 'border-accent/40 bg-accent/10 text-fg'}`}>

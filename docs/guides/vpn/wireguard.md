@@ -7,7 +7,7 @@ Use generic WireGuard profiles with providers such as ProtonVPN, IVPN, AirVPN, o
 ## Important rules before importing
 
 1. **Endpoints must be IP addresses and ports (`ip:port`).** Hostnames (like `vpn.example.com:51820`) are rejected because resolving them would require plaintext DNS outside the tunnel.
-2. **`operator` is required.** Give every profile a short lowercase slug identifying who operates that server (for example `proton`, `ivpn`, `self-hosted`). Blind Compass uses this slug to enforce `Operator(VPN) != Operator(Relay) != Operator(Resolver)`.
+2. **`operator` is required.** Give every profile a short lowercase slug identifying who operates that server (for example `proton`, `ivpn`, `self-hosted`). Blind Compass uses this slug—together with the routed ASN (from its embedded `iptoasn.com` table) and `/24` or IPv6 `/48` subnet—to keep the VPN **Exit**, **Relay**, and **Resolver** separate. Unknown ASNs are refused, and any legacy `asn:` field on relays/resolvers is ignored.
 3. **Separate keys for a Pair.** If you run two Nodes in a **Pair**, create a separate WireGuard device key for each Node. Reusing one custom key on the same WireGuard server causes the two Nodes to disconnect each other.
 
 ## Import a `.conf` file in the console
@@ -43,7 +43,9 @@ Configure under `vpn.mode`:
 ## Upstream protocol note (DNSCrypt vs ODoH)
 
 - **DNSCrypt v2** (3-hop through an anonymizing **Relay**) is enabled by default.
-- **ODoH** (RFC 9230 Oblivious DoH) is **opt-in** (`upstream.protocols: [dnscrypt, odoh]`). It requires `dnscrypt` enabled and `pool_size` of `2` or more. Because Blind Compass never uses an ODoH target key on the same **Tunnel** that fetched it, ODoH starts after the first tunnel rotation (or right away in `scatter` mode).
+- **ODoH** (RFC 9230 Oblivious DoH) is a supported protocol (`upstream.protocols: [dnscrypt, odoh]`) with `upstream.odoh_share` (default `50%` of primary routes; `0` disables ODoH). It requires `dnscrypt` enabled (to resolve relay and target hostnames through the tunnel) and `pool_size` of `2` or more (minimum `2`).
+- A target’s ODoH key is trusted only after **two VPN exits in different networks** fetch the same key `2` to `10` minutes apart. Keys refresh after `12` hours, expire at `24` hours, and trigger a `1`-hour cooldown if exits disagree after two votes. On **VPN & Routes**, key status appears as **Trusted**, **Waiting for key**, **Waiting for second exit**, **Same exit network**, **Key cooldown**, or **Needs DNSCrypt**.
+- ODoH is suspended on direct egress (`--allow-direct-egress`).
 - **Live ODoH** against public relays has not been tested yet.
 
 ## Verification

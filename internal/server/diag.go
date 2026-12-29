@@ -83,6 +83,16 @@ func (s *Server) handleTrace(w http.ResponseWriter, r *http.Request) {
 	ok(w, res)
 }
 
+func (s *Server) handleDNSSECTest(w http.ResponseWriter, r *http.Request) {
+	res, err := s.ctl.TestDNSSEC(r.Context())
+	if err != nil {
+		diagError(w, err)
+		return
+	}
+	res.Attempts = list(res.Attempts)
+	ok(w, res)
+}
+
 func (s *Server) handleHistory(w http.ResponseWriter, _ *http.Request) {
 	h := list(slices.Clone(s.ctl.RouteHistory()))
 	for i := range h {

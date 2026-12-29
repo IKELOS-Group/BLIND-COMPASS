@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -70,6 +72,22 @@ func load(t *testing.T, s model.ConfigStore) (*model.Config, int64) {
 	return cfg, rev
 }
 
+func TestPrimarySharedApplyRequiresAdminForDNSSEC(t *testing.T) {
+	s, _ := newStore(t, 1)
+	cfg, rev := load(t, s)
+	next := cfg.Clone()
+	next.DNSSEC.Validate = new(false)
+	p := &primary{authenticator: authenticator{store: s}}
+	res := p.applyAuthChecked(t.Context(), cfg, next, rev, "apply", "", "", false)
+	if res.Status != http.StatusForbidden || !strings.Contains(res.Error, "DNSSEC") {
+		t.Fatalf("apply scope result = %+v, want DNSSEC forbidden", res)
+	}
+	res = p.applyAuthChecked(t.Context(), cfg, next, rev, "admin", "", "", false)
+	if res.Status != http.StatusOK || !res.Changed {
+		t.Fatalf("admin scope result = %+v, want successful change", res)
+	}
+}
+
 func apply(t *testing.T, s model.ConfigStore, cfg *model.Config) int64 {
 	t.Helper()
 	result, err := s.Apply(t.Context(), cfg, model.ApplyOptions{})
@@ -77,6 +95,32 @@ func apply(t *testing.T, s model.ConfigStore, cfg *model.Config) int64 {
 		t.Fatal(err)
 	}
 	return result.Revision
+}
+
+// listenNonEphemeral binds a free loopback TCP port outside the OS ephemeral
+// range (32768-60999 on Linux) so concurrent :0 binds and outbound dials cannot
+// steal the port across a close-and-rebind.
+func listenNonEphemeral(t *testing.T) net.Listener {
+	t.Helper()
+	const base, span = 20000, 12000
+	start := rand.IntN(span)
+	for i := range span {
+		port := base + (start+i)%span
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			return ln
+		}
+	}
+	t.Fatal("no free non-ephemeral loopback port available")
+	return nil
+}
+
+func reserveNonEphemeralAddr(t *testing.T) string {
+	t.Helper()
+	ln := listenNonEphemeral(t)
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
 }
 
 func start(t *testing.T, opts Options, cfg model.HAConfig) *Manager {
@@ -164,6 +208,8 @@ func TestReplication(t *testing.T) {
 		{Address: "[fd00::1]"},
 	}
 	p.Cache.MaxEntries = 4000
+	p.DNSSEC.Validate = new(false)
+	p.DNSSEC.NegativeTrustAnchors = []string{"corp.example"}
 	p.Upstream.PoolSize = 3
 	p.VPN.Mode = model.EgressScatter
 	p.VPN.MinInterval = model.Duration(time.Minute)
@@ -176,7 +222,7 @@ func TestReplication(t *testing.T) {
 	primaryRevision := apply(t, source, p)
 	p, _ = load(t, source)
 	primaryConfig := p.HA
-	primaryConfig.ListenAddress = "127.0.0.1:0"
+	primaryConfig.ListenAddress = reserveNonEphemeralAddr(t)
 	options := Options{Store: source, Vault: v1, ZonesDir: zonesDir, TLSConfig: func() *tls.Config {
 		return &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return nil, errors.New("managed certificate unavailable")
@@ -225,6 +271,9 @@ func TestReplication(t *testing.T) {
 	waitRevision(primaryRevision, 3*time.Second)
 
 	got, _ := load(t, destination)
+	if !reflect.DeepEqual(got.DNSSEC, p.DNSSEC) {
+		t.Fatalf("DNSSEC settings did not replicate: %+v", got.DNSSEC)
+	}
 	if got.Site != p.Site || got.Blocking != p.Blocking || got.Cache != p.Cache || !reflect.DeepEqual(got.Protections, p.Protections) || !reflect.DeepEqual(got.Upstream, p.Upstream) {
 		t.Fatal("replicated settings differ from the primary")
 	}
@@ -336,7 +385,7 @@ func TestReplication(t *testing.T) {
 
 func TestAuthentication(t *testing.T) {
 	s, v := newStore(t, 1)
-	cfg := model.HAConfig{Mode: model.HAPrimary, ListenAddress: "127.0.0.1:0", Token: testToken}
+	cfg := model.HAConfig{Mode: model.HAPrimary, ListenAddress: reserveNonEphemeralAddr(t), Token: testToken}
 	primary := start(t, Options{Store: s, Vault: v}, cfg)
 	base := "https://" + primary.Addr().String()
 	tlsConfig, err := clientTLS(model.HAConfig{CAPEM: primary.CAPEM()})
@@ -529,10 +578,7 @@ func TestConfigureRecoversAfterFailedStart(t *testing.T) {
 			name = "new address"
 		}
 		t.Run(name, func(t *testing.T) {
-			busy, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			busy := listenNonEphemeral(t)
 			defer busy.Close()
 			db, v := newStore(t, 1)
 			m := New(Options{Store: db, Vault: v})
@@ -838,13 +884,8 @@ func TestAuthReplication(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reserve a closed port so the Secondary starts never-synced.
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	haAddr := free.Addr().String()
-	free.Close()
+	// Reserve a closed non-ephemeral port so the Secondary starts never-synced.
+	haAddr := reserveNonEphemeralAddr(t)
 
 	// Prepare primary store with its own account, but don't start primary yet.
 	pCfg, _ := load(t, source)

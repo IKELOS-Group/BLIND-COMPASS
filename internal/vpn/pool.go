@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -41,7 +42,7 @@ type Options struct {
 	Bind func() conn.Bind
 
 	HandshakeTimeout time.Duration // default 10s
-	VerifyTimeout    time.Duration // default 20s
+	VerifyTimeout    time.Duration // default 30s, one route admission run
 	HealthInterval   time.Duration // default 2s
 	// StallAfter fails a tunnel whose sent data gets nothing back. A healthy
 	// peer answers within 10s even if the destination does not.
@@ -102,7 +103,7 @@ type member struct {
 	fault      *model.Fault
 }
 
-var _ model.Egress = (*Pool)(nil)
+var _ model.SelectiveEgress = (*Pool)(nil)
 
 // New builds an idle pool. Call Configure and Start.
 func New(o Options) (*Pool, error) {
@@ -121,7 +122,7 @@ func New(o Options) (*Pool, error) {
 		}
 	}
 	def(&o.HandshakeTimeout, 10*time.Second)
-	def(&o.VerifyTimeout, 20*time.Second)
+	def(&o.VerifyTimeout, 30*time.Second)
 	def(&o.HealthInterval, 2*time.Second)
 	def(&o.StallAfter, 15*time.Second)
 	def(&o.StaleAfter, 180*time.Second)
@@ -352,6 +353,12 @@ func (p *Pool) RefreshCatalog(ctx context.Context, hc *http.Client) error {
 // weighted by inverse RTT. It never waits and never falls back to the host
 // network unless that was allowed at startup.
 func (p *Pool) Acquire(ctx context.Context) (model.EgressLease, error) {
+	return p.AcquireWhere(ctx, nil)
+}
+
+// AcquireWhere selects among ready tunnels the caller can use. Without a
+// matching VPN it retains the usual VPN-first behaviour.
+func (p *Pool) AcquireWhere(ctx context.Context, allow func(model.TunnelInfo) bool) (model.EgressLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -362,16 +369,54 @@ func (p *Pool) Acquire(ctx context.Context) (model.EgressLease, error) {
 	}
 	if len(p.live) == 0 {
 		if p.direct != nil && p.directOK {
+			if allow != nil && !allow(p.direct.Info()) {
+				return nil, model.ErrNoRoute
+			}
 			return &lease{p: p, d: p.direct}, nil
 		}
 		return nil, model.ErrNoEgress
 	}
-	m := p.live[0]
-	if len(p.live) > 1 {
-		m = weighted(p.live)
+	members := p.live
+	if allow != nil {
+		members = nil
+		for _, m := range p.live {
+			if allow(m.t.info) {
+				members = append(members, m)
+			}
+		}
+	}
+	if len(members) == 0 {
+		return nil, model.ErrNoRoute
+	}
+	m := members[0]
+	if len(members) > 1 {
+		m = weighted(members)
 	}
 	m.leases++
 	return &lease{p: p, m: m, d: m.t}, nil
+}
+
+// AcquireTunnel leases one particular tunnel, live or still draining.
+func (p *Pool) AcquireTunnel(ctx context.Context, id string) (model.EgressLease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, model.ErrNoEgress
+	}
+	if p.direct != nil && p.directOK && p.direct.Info().ID == id {
+		return &lease{p: p, d: p.direct}, nil
+	}
+	members := slices.AppendSeq(slices.Clone(p.live), maps.Keys(p.draining))
+	for _, m := range members {
+		if !m.closing && m.t.Info().ID == id {
+			m.leases++
+			return &lease{p: p, m: m, d: m.t}, nil
+		}
+	}
+	return nil, model.ErrNoEgress
 }
 
 type lease struct {
@@ -518,11 +563,19 @@ func (p *Pool) Status() model.EgressStatus {
 }
 
 // ReportFailure marks a tunnel dead. Callers use it after repeated upstream
-// failures on the tunnel; it is replaced at once.
+// failures on the tunnel; it is replaced at once. A tunnel whose route report
+// says it still answers from backup routes is replaced make-before-break: it
+// stays in use until another has been verified.
 func (p *Pool) ReportFailure(tunnelID string) {
+	report, ok := p.opts.Verifier.RouteReport(tunnelID)
+	backupOnly := ok && report.BackupOnly
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		return
+	}
+	if tunnelID == directID && p.directOK && backupOnly {
+		p.mu.Unlock() // there is nothing to move to
 		return
 	}
 	if tunnelID == directID && p.directOK {
@@ -533,8 +586,15 @@ func (p *Pool) ReportFailure(tunnelID string) {
 		return
 	}
 	for _, m := range p.live {
+		if m.t.info.ID == tunnelID && backupOnly {
+			p.replaceLocked(m, &report)
+			p.mu.Unlock()
+			p.emit(model.EventWarn, "tunnel", string(model.FaultBackupOnly), m.t.info.Name,
+				fmt.Sprintf("%s is serving from a backup route only. Connecting a replacement.", m.t.info.Name))
+			return
+		}
 		if m.t.info.ID == tunnelID {
-			const reason = "all previously working routes failed"
+			const reason = "upstream routes can no longer serve lookups"
 			p.failLocked(m, connectionFault{Code: model.FaultRoutesLost, Detail: reason})
 			p.mu.Unlock()
 			p.emitTunnelFailure(m.t.info.Name, model.FaultRoutesLost, reason)
@@ -552,6 +612,15 @@ func (p *Pool) failLocked(m *member, failure connectionFault) {
 		Since: m.fault.At, LastError: failure.Detail, Fault: m.fault,
 	}
 	p.retireLocked(m, model.TunnelFailed)
+	p.resetBackoffLocked()
+}
+
+// replaceLocked makes a degraded tunnel due for rotation now. A replacement
+// that does not verify is rejected like any candidate and m stays.
+func (p *Pool) replaceLocked(m *member, report *model.RouteReport) {
+	m.fault = p.recordFaultLocked(m.cand, connectionFault{Code: model.FaultBackupOnly,
+		Detail: "serving from backup route only", Routes: report})
+	m.nextRotate = time.Now()
 	p.resetBackoffLocked()
 }
 

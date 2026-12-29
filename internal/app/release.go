@@ -468,6 +468,8 @@ func (a *App) VerifyOnboardingVPN(ctx context.Context, callerIP, queryName strin
 					hint = fmt.Sprintf("The fastest route rejected for latency on %s took %.0f ms (median) against a %.0f ms limit.", t.Name, math.Ceil(r.BestMillis), r.LimitMillis)
 				}
 				faultHints = appendUnique(faultHints, hint+" Choose a closer VPN location or adjust Latency limit in VPN & Routes → Settings.")
+			case model.FaultBackupOnly:
+				faultHints = appendUnique(faultHints, fmt.Sprintf("%s is serving from a backup route only: no route within the latency limit works.", t.Name))
 			case model.FaultFewOperators:
 				faultHints = appendUnique(faultHints, "No Relay/Resolver pair had distinct operators from your VPN provider. Check your VPN operator name.")
 			default:
@@ -947,6 +949,7 @@ func (a *App) Diagnostics(ctx context.Context) (model.DiagnosticsReport, error) 
 	if err != nil {
 		return model.DiagnosticsReport{}, err
 	}
+	in.DNSSEC = a.recentDNSSEC(ctx)
 	return diagreport.Evaluate(in), nil
 }
 
@@ -955,6 +958,7 @@ func (a *App) SupportReport(ctx context.Context) (model.SupportReport, error) {
 	if err != nil {
 		return model.SupportReport{}, err
 	}
+	in.DNSSEC = a.recentDNSSEC(ctx)
 	return diagreport.BuildSupportReport(in), nil
 }
 

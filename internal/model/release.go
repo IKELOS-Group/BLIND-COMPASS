@@ -222,6 +222,7 @@ const (
 	CheckListReadiness      = "list_readiness"
 	CheckDNSListeners       = "dns_listeners"
 	CheckStorage            = "storage"
+	CheckDNSSEC             = "dnssec"
 )
 
 type HealthCheck struct {
@@ -234,9 +235,10 @@ type HealthCheck struct {
 }
 
 type DiagnosticsReport struct {
-	GeneratedAt time.Time     `json:"generated_at"`
-	Overall     string        `json:"overall"` // "ok", "warn", "bad"
-	Checks      []HealthCheck `json:"checks"`
+	GeneratedAt time.Time         `json:"generated_at"`
+	Overall     string            `json:"overall"` // "ok", "warn", "bad"
+	Checks      []HealthCheck     `json:"checks"`
+	DNSSEC      *DNSSECTestResult `json:"dnssec,omitempty"`
 }
 
 type SupportReport struct {
@@ -261,9 +263,9 @@ const (
 )
 
 type BackupCreateOptions struct {
-	Kind                 string
-	IncludeQueryHistory  bool
-	AppVersion           string
+	Kind                string
+	IncludeQueryHistory bool
+	AppVersion          string
 }
 
 type BackupSummary struct {

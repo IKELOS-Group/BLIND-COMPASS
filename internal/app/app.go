@@ -31,6 +31,7 @@ import (
 	dnsserver "blind-compass/internal/dns"
 	"blind-compass/internal/dns/authzone"
 	"blind-compass/internal/dns/cache"
+	"blind-compass/internal/dns/dnssec"
 	"blind-compass/internal/dns/filter"
 	"blind-compass/internal/dns/reverse"
 	"blind-compass/internal/dns/views"
@@ -88,14 +89,23 @@ type Options struct {
 	// Test hooks for upstream probes, roots, and stamp list refresh.
 	UpstreamProbeNames       []string
 	UpstreamSignedName       string
+	UpstreamBogusName        string
 	UpstreamRootCAs          *x509.CertPool
+	UpstreamLookupASN        func(netip.Addr) (uint32, bool)
 	UpstreamODoHConfigs      func(ctx context.Context, targetHost string) ([]byte, error)
+	UpstreamODoHNow          func() time.Time
+	UpstreamODoHConfirmMin   time.Duration
+	UpstreamODoHConfirmMax   time.Duration
 	UpstreamAdmitTimeout     time.Duration
 	UpstreamMaxCandidates    int
 	UpstreamConcurrency      int
 	UpstreamQuarantineFor    time.Duration
 	UpstreamMaintainInterval time.Duration
 	UpstreamListBaseURL      string
+
+	// DNSSECPrewarmInterval refreshes prewarmed keys. Zero uses the default;
+	// negative disables prewarming.
+	DNSSECPrewarmInterval time.Duration
 
 	// Periodic refresh intervals. Zero uses the default; negative disables.
 	CatalogRefreshInterval time.Duration
@@ -128,6 +138,9 @@ type App struct {
 	assistant    *assistant.Assistant
 	events       events.Log
 	tracing      atomic.Bool
+	dnssecMu     sync.Mutex // guards dnssecLast and dnssecAt
+	dnssecLast   *model.DNSSECTestResult
+	dnssecAt     time.Time
 	metrics      *telemetry.Metrics
 	pipeline     *dnsserver.Pipeline
 	dnsServer    *dnsserver.Server
@@ -145,13 +158,13 @@ type App struct {
 
 	tunnelFails chan string
 
-	lifeMu    sync.Mutex
-	started   bool
-	closed    bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	watchStop func()
+	lifeMu     sync.Mutex
+	started    bool
+	closed     bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	watchStop  func()
 	ctrlSrv    *server.Server
 	ctrlLn     net.Listener
 	ctrlAddr   string
@@ -169,6 +182,7 @@ type App struct {
 	curViews       *views.Classifier
 	curZones       *authzone.Engine
 	curCache       *cache.Cache
+	curValidator *dnssec.Validator
 	storeRevision  int64
 	activeRevision int64
 	configError    string
@@ -284,10 +298,16 @@ func New(opts Options) (*App, error) {
 			default:
 			}
 		},
+		OnBackupAnswer: func(reason string) { a.metrics.ObserveBackupAnswer(reason) },
 		ODoHConfigs:      opts.UpstreamODoHConfigs,
+		ODoHNow:          opts.UpstreamODoHNow,
+		ODoHConfirmMin:   opts.UpstreamODoHConfirmMin,
+		ODoHConfirmMax:   opts.UpstreamODoHConfirmMax,
 		RootCAs:          opts.UpstreamRootCAs,
+		LookupASN:        opts.UpstreamLookupASN,
 		ProbeNames:       opts.UpstreamProbeNames,
 		SignedName:       opts.UpstreamSignedName,
+		BogusName:        opts.UpstreamBogusName,
 		AdmitTimeout:     opts.UpstreamAdmitTimeout,
 		MaxCandidates:    opts.UpstreamMaxCandidates,
 		Concurrency:      opts.UpstreamConcurrency,
@@ -323,7 +343,9 @@ func New(opts Options) (*App, error) {
 	a.pool = pool
 	a.engine.SetEgress(pool)
 
-	a.tunnelClient = tunnelhttp.New(pool, engine, 30*time.Second)
+	// Everything the daemon looks up for itself is validated, like a client's.
+	self := dnsserver.SelfResolver{Upstream: engine, Validator: engine.Validator}
+	a.tunnelClient = tunnelhttp.New(pool, self, 30*time.Second)
 
 	a.filter = filter.New(filter.Options{
 		Client:   a.tunnelClient,
@@ -362,9 +384,9 @@ func New(opts Options) (*App, error) {
 		Store:        st,
 		TunnelClient: a.tunnelClient,
 		TunnelDial: func(ctx context.Context, network, hostport string) (net.Conn, error) {
-			return tunnelhttp.Dial(ctx, pool, engine, network, hostport)
+			return tunnelhttp.Dial(ctx, pool, self, network, hostport)
 		},
-		Resolver: engine,
+		Resolver: self,
 		Logger:   opts.Logger,
 		OnCertificateNames: func(names []string) {
 			a.updateDDR(func(next *ddrSnapshot) { next.certNames = names })
@@ -501,6 +523,15 @@ func (a *App) Start(ctx context.Context) error {
 	// Start periodic tunnel-only tasks once egress is healthy.
 	a.wg.Add(1)
 	go a.runTunnelTasks()
+
+	interval := a.opts.DNSSECPrewarmInterval
+	if interval == 0 {
+		interval = prewarmInterval
+	}
+	if interval > 0 {
+		a.wg.Add(1)
+		go a.runPrewarm(interval)
+	}
 
 	// Watch store revisions and reconcile live.
 	a.wg.Add(1)

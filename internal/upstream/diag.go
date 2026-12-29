@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -16,12 +17,16 @@ import (
 type rejection string
 
 const (
-	admitted       rejection = "admitted"
-	rejectedSlow   rejection = "slow"
-	rejectedLossy  rejection = "lossy"
-	rejectedDNSSEC rejection = "dnssec"
-	rejectedFailed rejection = "failed"
-	rejectedLost   rejection = "lost"
+	admitted               rejection = "admitted"
+	rejectedSlow           rejection = "slow"
+	rejectedLossy          rejection = "lossy"
+	rejectedDNSSEC         rejection = "dnssec"
+	rejectedMaterial       rejection = "dnssec_material"
+	rejectedFailed         rejection = "failed"
+	rejectedLost           rejection = "lost"
+	rejectedNetworkUnknown rejection = "network_unknown"
+	rejectedNetworkOverlap rejection = "network_overlap"
+	rejectedBogus          rejection = "bogus_data"
 )
 
 type probeRejection struct {
@@ -44,7 +49,7 @@ func (r *route) medianMillisCeil() int64 {
 	return (r.rtt + time.Millisecond - 1).Milliseconds()
 }
 
-func (e *Engine) routeEvent(t *tunnel, r *route, code rejection) {
+func (e *Engine) routeEvent(t *tunnel, r *route, code rejection, reason string) {
 	if e.opts.Event == nil || e.tunnels[t.info.ID] != t {
 		return
 	}
@@ -53,16 +58,31 @@ func (e *Engine) routeEvent(t *tunnel, r *route, code rejection) {
 	switch code {
 	case admitted:
 		level, message = model.EventInfo, "passed its tests and is ready for lookups."
+		if e.set.isBackup(r) {
+			message = "passed its tests and is kept as a backup route."
+		}
 	case rejectedSlow:
-		message = fmt.Sprintf("took %d ms (median), over the %d ms limit.", r.medianMillisCeil(), e.set.maxRTT.Milliseconds())
+		message = fmt.Sprintf("took %d ms (median), over the %d ms limit.", r.medianMillisCeil(), e.set.backupRTT.Milliseconds())
 	case rejectedLossy:
 		message = "lost one or more test lookups."
 	case rejectedDNSSEC:
 		message = "did not validate a signed test name."
+		if r.bogusAccepted {
+			message = "did not reject a bogus test name."
+		}
+	case rejectedMaterial:
+		message = "does not carry DNSSEC data intact."
+		if strings.Contains(reason, cannotCarry) {
+			message = cannotCarry + "."
+		}
 	case rejectedFailed:
 		message = "could not complete its tests."
 	case rejectedLost:
 		message = "was quarantined after repeated lookup failures."
+	case rejectedBogus:
+		message = "was quarantined after returning data that failed DNSSEC validation."
+	case rejectedNetworkUnknown, rejectedNetworkOverlap, rejection(model.FaultVPNNetworkUnknown), rejection(model.FaultVPNNetworkOverlap):
+		message = "was rejected because the " + reason + "."
 	}
 	relay := r.relayName()
 	if relay == "" {
@@ -73,6 +93,46 @@ func (e *Engine) routeEvent(t *tunnel, r *route, code rejection) {
 		Kind: "route", Code: string(code), Subject: subject,
 		Message: subject + " " + message, Level: level,
 	})
+}
+
+func (e *Engine) odohDisagreement(target *server) {
+	if e.opts.Event != nil {
+		e.opts.Event(model.Event{Kind: "route", Code: "odoh_key_disagreement", Level: model.EventWarn,
+			Subject: target.name, Message: target.name + " returned different keys across VPN exits. New confirmations are paused for one hour."})
+	}
+}
+
+func (t *tunnel) resetRouteMinimumLocked() {
+	t.minimumReported = false
+	if t.strandedReported {
+		t.reported, t.strandedReported, t.degradedReported = false, false, false
+	}
+}
+
+func (e *Engine) noteRouteMinimumLocked(t *tunnel) {
+	if e.tunnels[t.info.ID] != t {
+		return
+	}
+	if e.hasServingPairLocked(t) {
+		t.resetRouteMinimumLocked()
+		return
+	}
+	if !t.minimumReported && e.opts.Event != nil {
+		t.minimumReported = true
+		fault := e.reportRoutesLocked(t).Fault
+		reason := "needs a route within the latency limit and a route with other operators before it can serve lookups."
+		if e.lastResortLocked(t, e.eligibleRoutesLocked(t, t.info)) {
+			reason = "is serving from its backup route only: no route within the latency limit works."
+		}
+		switch fault {
+		case model.FaultVPNNetworkUnknown:
+			reason = "has an unknown VPN endpoint ASN."
+		case model.FaultVPNNetworkOverlap:
+			reason = "shares a VPN network with every otherwise eligible route."
+		}
+		e.opts.Event(model.Event{Kind: "route", Code: string(fault), Level: model.EventWarn,
+			Subject: t.info.Name, Message: t.info.Name + " " + reason})
+	}
 }
 
 // RouteReport summarizes the policy and route tests on a known tunnel.
@@ -87,20 +147,43 @@ func (e *Engine) RouteReport(id string) (model.RouteReport, bool) {
 }
 
 func (e *Engine) reportRoutesLocked(t *tunnel) model.RouteReport {
+	e.syncBogusLocked(t, time.Now())
 	report := model.RouteReport{LimitMillis: millis(e.set.maxRTT), Admitted: len(t.routes)}
+	if !e.hasServingPairLocked(t) {
+		report.Fault = model.FaultInsufficientDisjointRoutes
+	}
+	var candidates, vpnOverlaps int
+	count := func(relay, resolver *server) {
+		if !e.set.policy.allowsOperators(t.info, relay, resolver) {
+			return
+		}
+		candidates++
+		err := t.candidateError(e.set.policy, relay, resolver)
+		if err == nil {
+			report.Eligible++
+		} else if rejectionOf(err) == rejection(model.FaultVPNNetworkOverlap) {
+			vpnOverlaps++
+		}
+	}
 	for _, resolver := range e.resolvers {
 		if resolver.protocol() == protoODoH &&
-			(!e.set.policy.threeHop || e.usableKeyLocked(resolver.stamp.Host, t.info.ID) == nil) {
+			(e.set.odohReserve(t.info) == 0 || e.usableKeyLocked(resolver.stamp.Host, t.info) == nil) {
 			continue
 		}
 		if e.set.policy.threeHop {
 			for _, relay := range e.relays {
-				if e.set.policy.allows(t.info, relay, resolver) {
-					report.Eligible++
-				}
+				count(relay, resolver)
 			}
-		} else if e.set.policy.allows(t.info, nil, resolver) {
-			report.Eligible++
+		} else {
+			count(nil, resolver)
+		}
+	}
+	if report.Fault != "" && !t.info.Direct {
+		switch {
+		case e.set.policy.allowsNetworks([]networkHop{vpnNetwork(t.info)}, false) != nil:
+			report.Fault = model.FaultVPNNetworkUnknown
+		case candidates > 0 && vpnOverlaps == candidates:
+			report.Fault = model.FaultVPNNetworkOverlap
 		}
 	}
 	best := func(ms float64) {
@@ -111,6 +194,11 @@ func (e *Engine) reportRoutesLocked(t *tunnel) model.RouteReport {
 	for _, r := range t.routes {
 		best(millis(r.rtt))
 	}
+	report.BackupOnly = e.lastResortLocked(t, e.eligibleRoutesLocked(t, t.info))
+	// Backups alone do not serve: latency is what keeps the tunnel out.
+	if !t.primaryLost && len(e.set.primaries(t.routes)) == 0 {
+		report.TooSlow, report.Admitted = len(t.routes), 0
+	}
 	for _, q := range t.bad {
 		// Only pairs that latency alone kept out count towards the fastest: a
 		// higher limit would not admit the others.
@@ -120,7 +208,7 @@ func (e *Engine) reportRoutesLocked(t *tunnel) model.RouteReport {
 			report.TooSlow++
 		case rejectedLossy:
 			report.Lossy++
-		case rejectedDNSSEC:
+		case rejectedDNSSEC, rejectedMaterial:
 			report.NoDNSSEC++
 		default:
 			report.Failed++
@@ -207,43 +295,41 @@ func (e *Engine) RouteHistory() []model.RouteHistory {
 type traceContextKey struct{}
 
 type lookupTrace struct {
-	attempts [2]model.TraceAttempt
-	count    int
-	relayRTT [2]time.Duration
+	attempts []model.TraceAttempt
+	relayRTT []time.Duration
 }
 
-func attemptIndex(retry bool) int {
-	if retry {
-		return 1
+// traceAttempt records the attempt launched nth.
+func (e *Engine) traceAttempt(trace *lookupTrace, t *tunnel, info model.TunnelInfo, r *route, n int, d time.Duration, err error) {
+	for len(trace.attempts) <= n {
+		trace.attempts = append(trace.attempts, model.TraceAttempt{})
+		trace.relayRTT = append(trace.relayRTT, 0)
 	}
-	return 0
-}
-
-func (e *Engine) traceAttempt(trace *lookupTrace, t *tunnel, info model.TunnelInfo, r *route, retry bool, d time.Duration, err error) {
-	i := attemptIndex(retry)
 	e.mu.Lock()
-	trace.attempts[i] = model.TraceAttempt{Route: r.info(info), Millis: millis(d)}
-	trace.relayRTT[i] = t.relayRTT[r.relayName()]
+	trace.attempts[n] = model.TraceAttempt{Route: r.info(info), Millis: millis(d)}
+	trace.relayRTT[n] = t.relayRTT[r.relayName()]
 	e.mu.Unlock()
 	if err != nil {
-		trace.attempts[i].Error = err.Error()
+		trace.attempts[n].Error = err.Error()
 	}
-	trace.count++
 }
 
-func (t *lookupTrace) win(retry bool) { t.attempts[attemptIndex(retry)].Won = true }
+func (t *lookupTrace) win(n int) { t.attempts[n].Won = true }
 
 // Trace sends q like Resolve does and reports every attempt. Its estimates
 // cover the relay and resolver legs of the winning attempt.
-func (e *Engine) Trace(ctx context.Context, q *dns.Msg) (model.TraceResult, error) {
+// An observer sees a successful answer and may rewrite its DNSSEC outcome.
+func (e *Engine) Trace(ctx context.Context, q *dns.Msg, observe ...func(*model.TraceResult, *dns.Msg, model.RouteInfo)) (model.TraceResult, error) {
 	trace := lookupTrace{}
 	start := time.Now()
-	msg, _, err := e.resolve(ctx, q, &trace)
+	msg, via, err := e.resolve(ctx, q, &trace, nil)
 	out := model.TraceResult{
 		TotalMillis: millis(time.Since(start)),
-		Answer:      []string{}, Hops: []model.TraceHop{}, Attempts: trace.attempts[:trace.count],
+		Answer:      []string{}, Hops: []model.TraceHop{}, Attempts: append([]model.TraceAttempt{}, trace.attempts...),
 	}
 	if q != nil && len(q.Question) == 1 {
+		opt := q.IsEdns0()
+		out.DO, out.CD = opt != nil && opt.Do(), q.CheckingDisabled
 		out.Name = q.Question[0].Name
 		out.Type = dns.TypeToString[q.Question[0].Qtype]
 	}
@@ -251,12 +337,16 @@ func (e *Engine) Trace(ctx context.Context, q *dns.Msg) (model.TraceResult, erro
 		out.Error = err.Error()
 		return out, nil
 	}
+	out.AD, out.EDE = msg.AuthenticatedData, model.EDECodes(msg)
 	out.Rcode = dns.RcodeToString[msg.Rcode]
 	if out.Rcode == "" {
 		out.Rcode = strconv.Itoa(msg.Rcode)
 	}
 	for _, rr := range msg.Answer {
 		out.Answer = append(out.Answer, rr.String())
+	}
+	for _, o := range observe {
+		o(&out, msg, via)
 	}
 	for i, a := range out.Attempts {
 		if !a.Won {

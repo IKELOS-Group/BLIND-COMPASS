@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks'
 import { call, describe, type Config, type Protections, type QueryEvent } from '../api'
+import { DnssecDetail, DnssecVerdict } from '../dnssec'
 import { protectionName } from '../logic/blocking'
+import { dnssecStatus, dnssecTooltip } from '../logic/dnssec'
 import { matchesQueryFilter, parseQueriesHash } from '../logic/queries'
 import { usePair } from '../pair'
 import { NodeSwitcher, PeerUnavailable, SharedReadOnly } from '../pair-status'
@@ -160,10 +162,16 @@ function QueryFeed({ mode }: { mode: QueryMode }) {
                 </td>
                 <td class="font-mono [overflow-wrap:anywhere]">{e.name}</td>
                 <td>{e.type}</td>
-                <td class={e.source === 'blocked' || e.source === 'failed' ? 'text-bad' : ''} title={e.rule ?? e.error}>
+                <td class={e.source === 'blocked' || e.source === 'failed' ? 'text-bad' : ''} title={[e.rule ?? e.error, dnssecTooltip(e)].filter(Boolean).join('\n') || undefined}>
                   {e.source}
                   {e.rcode !== 'NOERROR' && ` ${e.rcode}`}
                   {e.source === 'blocked' && e.protection && ` · ${protectionName(protections, e.protection)}`}
+                  {dnssecStatus(e) && (
+                    <details>
+                      <summary class="touch cursor-pointer"><DnssecVerdict outcome={e} /></summary>
+                      <DnssecDetail outcome={e} />
+                    </details>
+                  )}
                 </td>
                 <td>{e.ms.toFixed(1)}</td>
                 <td>

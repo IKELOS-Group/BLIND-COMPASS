@@ -315,27 +315,14 @@ func (a *App) Simulate(ctx context.Context, r model.SimulateRequest) (model.Simu
 	if name == "" {
 		return model.SimulateResult{}, errors.New("query name is required")
 	}
-	q, err := diagnosticQuestion(name, r.Type)
+	q, err := diagnosticQuestion(name, r.Type, r.DO, r.CD)
 	if err != nil {
 		return model.SimulateResult{}, err
 	}
 
 	listener := strings.TrimSpace(r.Listener)
 	if listener == "" {
-		a.stateMu.Lock()
-		for i, l := range a.applied.allListen {
-			admitted := false
-			if a.curViews != nil {
-				_, admitted = a.curViews.Classify(l.Name, client)
-			}
-			if i == 0 || admitted {
-				listener = l.Name
-			}
-			if admitted {
-				break
-			}
-		}
-		a.stateMu.Unlock()
+		listener = a.diagnosticListener(client)
 	}
 
 	resp, ev := a.pipeline.Handle(ctx, model.QueryRequest{

@@ -88,6 +88,7 @@ func (s *Server) routes(ui http.Handler) {
 		"GET /servers":                  {scopeRead, func(w http.ResponseWriter, _ *http.Request) { ok(w, list(s.ctl.Servers())) }},
 		"POST /servers/preview":         {scopeRead, s.handlePreview},
 		"POST /servers/test":            {scopeApply, s.handleServerTest},
+		"POST /diagnostics/dnssec":      {scopeApply, s.handleDNSSECTest},
 		"POST /trace":                   {scopeApply, s.handleTrace},
 		"GET /upstream/history":         {scopeRead, s.handleHistory},
 		"GET /mullvad/locations":        {scopeRead, func(w http.ResponseWriter, _ *http.Request) { ok(w, list(s.ctl.MullvadLocations())) }},

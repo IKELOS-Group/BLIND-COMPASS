@@ -27,18 +27,31 @@ func TestEmbeddedLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := map[string]int{}
+	odohResolverOps := map[string]bool{}
+	odohRelayOps := map[string]bool{}
 	for _, s := range e.resolvers {
 		if s.operator == "" {
 			t.Fatalf("%s has no operator", s.name)
 		}
 		count["resolver "+s.protocol()]++
+		if s.protocol() == protoODoH {
+			odohResolverOps[s.operator] = true
+		}
 	}
 	for _, s := range e.relays {
 		count["relay "+s.protocol()]++
+		if s.protocol() == protoODoH {
+			odohRelayOps[s.operator] = true
+		}
 	}
 	t.Log(count)
-	if count["resolver dnscrypt"] < 100 || count["relay dnscrypt"] < 100 || count["resolver odoh"] == 0 || count["relay odoh"] == 0 {
-		t.Fatalf("too few built-ins: %v", count)
+	if count["resolver dnscrypt"] < 100 || count["relay dnscrypt"] < 100 ||
+		count["resolver odoh"] < 80 || count["relay odoh"] < 3 ||
+		len(odohResolverOps) < 4 || len(odohRelayOps) < 3 {
+		t.Fatalf("too few built-ins: %v (odoh ops: resolvers=%d relays=%d)", count, len(odohResolverOps), len(odohRelayOps))
+	}
+	if len(e.withheld) != 0 {
+		t.Fatalf("embedded curated entries withheld: %+v", e.withheld)
 	}
 
 	data, _ := bootstrapFS.ReadFile("bootstrap/" + listRelays)

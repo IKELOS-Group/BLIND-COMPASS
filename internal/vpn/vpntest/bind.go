@@ -12,13 +12,17 @@ import (
 
 // Bind is a WireGuard UDP bind that only ever uses 127.0.0.1.
 type Bind struct {
-	mu   sync.Mutex
-	c    *net.UDPConn
-	drop atomic.Bool
+	mu            sync.Mutex
+	c             *net.UDPConn
+	drop          atomic.Bool
+	aliasLoopback bool
 }
 
 // NewBind matches vpn.Options.Bind.
 func NewBind() conn.Bind { return &Bind{} }
+
+// NewAliasBind routes advertised loopback aliases to listeners on 127.0.0.1.
+func NewAliasBind() conn.Bind { return &Bind{aliasLoopback: true} }
 
 type endpoint struct{ ap netip.AddrPort }
 
@@ -77,8 +81,12 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if b.drop.Load() {
 		return nil
 	}
+	addr := ep.(*endpoint).ap
+	if b.aliasLoopback {
+		addr = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), addr.Port())
+	}
 	for _, buf := range bufs {
-		if _, err := c.WriteToUDPAddrPort(buf, ep.(*endpoint).ap); err != nil {
+		if _, err := c.WriteToUDPAddrPort(buf, addr); err != nil {
 			return err
 		}
 	}

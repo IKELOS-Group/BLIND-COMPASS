@@ -4,13 +4,13 @@
 
 The embedded web console is organized into seven top-level pages:
 
-- **Overview** — Health summary, active tunnel, routes, and recent status
-- **Queries** — Live in-memory **Query History** inspector (default last `2,000` queries) with quick allow/block actions
-- **Search** — Search across the optional external **Lookup Archive**
+- **Overview** — Health summary, active tunnel, routes, DNSSEC secure/bogus counts, and recent status
+- **Queries** — Live in-memory **Query History** inspector (default last `2,000` queries) with DNSSEC verdict badges and quick allow/block actions
+- **Search** — Search across the optional external **Lookup Archive**, including DNSSEC verdict and Extended DNS Error filters
 - **Blocking** — `Protections`, `Blocklists`, `Custom rules`, and `Settings`
 - **Local DNS** — `Zones`, `Client views`, `Reverse resolvers`, and `Query simulator`
 - **VPN & Routes** — Mullvad catalog, WireGuard profiles, server preview/test, trace, and route history
-- **System** — `General`, `Authentication`, `Listeners & TLS`, `Cache & logging`, `Lookup Archive`, `Assistant`, `Replication`, `Backups & recovery`, `Diagnostics & support`, and `Configuration`
+- **System** — `General`, `Authentication`, `Listeners & TLS`, `Cache & logging` *(includes **DNSSEC** settings)*, `Lookup Archive`, `Assistant`, `Replication`, `Backups & recovery`, `Diagnostics & support`, and `Configuration`
 - **Setup wizard** (`#/setup`) — Opened automatically during first-run setup and reachable from the **Resume setup →** banner while onboarding is active
 
 ## Local accounts and sessions
@@ -26,8 +26,8 @@ Create bearer tokens (prefixed `bct_`) with the minimum scope needed:
 | Scope | What it allows |
 | --- | --- |
 | `read` | View status, config exports (redacted), queries, events, cache, and `/metrics` |
-| `apply` | Apply config changes (except HA, TLS, accounts, or persistent query logging), refresh lists, pause blocking, flush cache, rotate exits, re-benchmark, trace |
-| `admin` | Everything including accounts, tokens, HA, TLS, Realms, and enabling persistent query logging |
+| `apply` | Apply config changes (except DNSSEC, HA, TLS, accounts, or persistent query logging), refresh lists, pause blocking, flush cache, rotate exits, re-benchmark, trace, run the DNSSEC self-test |
+| `admin` | Everything including DNSSEC settings, accounts, tokens, HA, TLS, Realms, and enabling persistent query logging |
 
 ## TLS certificates (`System -> Listeners & TLS`)
 

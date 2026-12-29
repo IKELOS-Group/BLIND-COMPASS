@@ -52,12 +52,13 @@ func until(t *testing.T, predicate func() bool) {
 
 func TestNamespacesAndTTLs(t *testing.T) {
 	var calls atomic.Int32
-	c := New(model.CacheConfig{MinTTL: 10, MaxTTL: 20}, func(_ context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
+	c := New(model.CacheConfig{MinTTL: 10, MaxTTL: 20}, func(ctx context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
 		n := calls.Add(1)
 		public := dns.CanonicalName(q.Question[0].Name) == "public.example."
 		ttl := uint32(5)
 		if public {
 			ttl = 180
+			SetValidation(ctx, model.Validation{Verdict: model.VerdictSecure})
 		}
 		return answer(q, ttl, byte(n), public), model.RouteInfo{}, nil
 	})
@@ -100,6 +101,7 @@ func TestStaleRefreshAndClose(t *testing.T) {
 	c := New(model.CacheConfig{}, func(ctx context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
 		switch calls.Add(1) {
 		case 1:
+			SetValidation(ctx, model.Validation{Verdict: model.VerdictSecure})
 			return answer(q, 10, 1, true), model.RouteInfo{}, nil
 		case 2:
 			close(started)
@@ -297,8 +299,9 @@ func TestBoundAndRefreshFailure(t *testing.T) {
 
 func TestNonOptimisticStaleFallback(t *testing.T) {
 	var calls atomic.Int32
-	c := New(model.CacheConfig{DisableOptimistic: true}, func(_ context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
+	c := New(model.CacheConfig{DisableOptimistic: true}, func(ctx context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
 		if calls.Add(1) == 1 {
+			SetValidation(ctx, model.Validation{Verdict: model.VerdictSecure})
 			return answer(q, 1, 1, true), model.RouteInfo{}, nil
 		}
 		return nil, model.RouteInfo{}, model.ErrNoEgress
@@ -326,8 +329,9 @@ func TestUncacheableRefreshDiscardsStaleAnswer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			c := New(model.CacheConfig{DisableOptimistic: !tc.optimistic}, func(_ context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
+			c := New(model.CacheConfig{DisableOptimistic: !tc.optimistic}, func(ctx context.Context, q *dns.Msg) (*dns.Msg, model.RouteInfo, error) {
 				if calls.Add(1) == 1 {
+					SetValidation(ctx, model.Validation{Verdict: model.VerdictSecure})
 					return answer(q, 1, 1, true), model.RouteInfo{}, nil
 				}
 				m := answer(q, 0, 2, false)

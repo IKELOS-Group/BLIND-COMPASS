@@ -152,6 +152,11 @@ var (
 	defaultAssistant = model.AssistantConfig{MaxAnswerTokens: 1500}
 )
 
+func defaultDNSSEC() model.DNSSECConfig {
+	validate := true
+	return model.DNSSECConfig{Validate: &validate}
+}
+
 func DefaultConfig() *model.Config {
 	return &model.Config{
 		Version:   model.ConfigVersion,
@@ -164,9 +169,10 @@ func DefaultConfig() *model.Config {
 		},
 		Upstream: model.UpstreamConfig{
 			Hops: model.ThreeHop, Protocols: []string{"dnscrypt"},
-			PoolSize: 6, MaxRTTMillis: model.DefaultMaxRTTMillis, RetryAfter: model.Duration(1200 * time.Millisecond),
+			PoolSize: 6, ODoHShare: new(model.DefaultODoHShare), MaxRTTMillis: model.DefaultMaxRTTMillis, BackupMaxRTTMillis: model.DefaultBackupMaxRTTMillis, RetryAfter: model.Duration(1200 * time.Millisecond),
 		},
 		Cache:     model.CacheConfig{MaxEntries: 100000, StaleMaxAge: model.Duration(24 * time.Hour), StaleTTL: 30, MaxTTL: 86400},
+		DNSSEC:    defaultDNSSEC(),
 		Telemetry: model.TelemetryConfig{RingSize: 2000},
 		Archive:   defaultArchive,
 		Assistant: defaultAssistant,
@@ -207,6 +213,15 @@ func snapshotCatalog(lists []model.BlocklistConfig) {
 			l.Name = entry.Name
 		}
 	}
+}
+
+// defaultLaterSettings fills upstream settings that a config stored by an
+// earlier release lacks. A read applies it too, so that the value shown is the
+// value in effect.
+func defaultLaterSettings(u *model.UpstreamConfig) {
+	defaultTo(&u.ODoHShare, new(model.DefaultODoHShare))
+	// A stored latency limit above the default must still load.
+	defaultTo(&u.BackupMaxRTTMillis, max(model.DefaultBackupMaxRTTMillis, u.MaxRTTMillis))
 }
 
 // Normalize returns a deep copy of input with defaults applied and empty
@@ -311,6 +326,7 @@ func normalize(input *model.Config) *model.Config {
 	defaultTo(&c.Upstream.Hops, d.Upstream.Hops)
 	defaultTo(&c.Upstream.PoolSize, d.Upstream.PoolSize)
 	defaultTo(&c.Upstream.MaxRTTMillis, d.Upstream.MaxRTTMillis)
+	defaultLaterSettings(&c.Upstream)
 	defaultTo(&c.Upstream.RetryAfter, d.Upstream.RetryAfter)
 	if len(c.Upstream.Protocols) == 0 {
 		c.Upstream.Protocols = d.Upstream.Protocols
@@ -322,6 +338,14 @@ func normalize(input *model.Config) *model.Config {
 	defaultTo(&c.Cache.StaleMaxAge, d.Cache.StaleMaxAge)
 	defaultTo(&c.Cache.StaleTTL, d.Cache.StaleTTL)
 	defaultTo(&c.Cache.MaxTTL, d.Cache.MaxTTL)
+	if c.DNSSEC.Validate == nil {
+		c.DNSSEC.Validate = d.DNSSEC.Validate
+	}
+	c.DNSSEC.NegativeTrustAnchors = nilIfEmpty(c.DNSSEC.NegativeTrustAnchors)
+	for i, name := range c.DNSSEC.NegativeTrustAnchors {
+		c.DNSSEC.NegativeTrustAnchors[i] = strings.ToLower(strings.TrimSpace(name))
+	}
+	c.DNSSEC.TrustAnchors = nilIfEmpty(c.DNSSEC.TrustAnchors)
 	defaultTo(&c.Telemetry.RingSize, d.Telemetry.RingSize)
 	defaultTo(&c.Archive.Database, d.Archive.Database)
 	defaultTo(&c.Archive.Table, d.Archive.Table)

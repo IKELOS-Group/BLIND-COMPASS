@@ -110,7 +110,7 @@ type buildAttempt struct {
 func (p *Pool) tunnelInfoLocked(c candidate) model.TunnelInfo {
 	return model.TunnelInfo{
 		ID: p.nextIDLocked(), Name: c.profile.Name, Operator: c.profile.Operator,
-		Jurisdiction: c.profile.Jurisdiction, City: c.city, Country: c.country,
+		Jurisdiction: c.profile.Jurisdiction, City: c.city, Country: c.country, EndpointAddr: c.endpoint.Addr(),
 	}
 }
 
@@ -202,14 +202,18 @@ func (p *Pool) connect(ctx context.Context, info model.TunnelInfo, c candidate, 
 	progress(model.TunnelVerifying)
 	vctx, vcancel := context.WithTimeout(ctx, p.opts.VerifyTimeout)
 	err = p.opts.Verifier.VerifyTunnel(vctx, t)
+	if err == nil {
+		err = vctx.Err()
+	}
 	vcancel()
 	var report *model.RouteReport
-	if test || err != nil {
-		if r, ok := p.opts.Verifier.RouteReport(info.ID); ok {
-			report = &r
-		}
+	// Verification can establish connectivity with a single route. Installing
+	// a live exit requires a disjoint pair so a rotation can keep serving.
+	r, reported := p.opts.Verifier.RouteReport(info.ID)
+	if reported && (test || err != nil || r.Fault == model.FaultInsufficientDisjointRoutes) {
+		report = &r
 	}
-	if err != nil {
+	if err != nil || reported && r.Fault == model.FaultInsufficientDisjointRoutes {
 		t.Close()
 		p.opts.Verifier.ForgetTunnel(info.ID)
 		return m, report, routeFault(report)
@@ -374,6 +378,9 @@ func (p *Pool) verifyDirect() {
 	ctx, cancel := context.WithTimeout(p.ctx, p.opts.VerifyTimeout)
 	defer cancel()
 	err := p.opts.Verifier.VerifyTunnel(ctx, p.direct)
+	if report, ok := p.opts.Verifier.RouteReport(directID); err == nil && ok && report.Fault != "" {
+		err = routeFault(&report)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err != nil {

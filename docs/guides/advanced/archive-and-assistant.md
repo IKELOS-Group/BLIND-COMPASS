@@ -21,6 +21,20 @@ Configuration fields (`archive`):
 
 *(Keeping write and read credentials separate limits what queries from the Search page can do.)*
 
+### DNSSEC columns and console views
+
+Blind Compass automatically adds five DNSSEC columns to existing and new ClickHouse archive tables (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`):
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `verdict` | `LowCardinality(String)` | Local validation verdict (`secure`, `insecure`, `bogus`, or empty) |
+| `do` | `Bool` | Client sent the DNSSEC OK (`DO`) flag |
+| `cd` | `Bool` | Client sent Checking Disabled (`CD`) |
+| `ad` | `Bool` | Authenticated Data (`AD`) flag returned to the client |
+| `ede` | `Array(UInt16)` | Extended DNS Error (RFC 8914) codes on the response |
+
+When those columns are present, **Search** shows **DNSSEC verdict** badges, adds **DNSSEC verdict** (`secure`, `insecure`, `bogus`) and **Extended DNS error** (`0`–`65535`) filters, and enables the **Domains failing validation** tab. **Overview** also shows counts of validated secure and bogus lookups and marks bogus counts on **Lookup Activity**. Live **Queries** always shows verdict badges and flag/EDE details regardless of whether the Archive is enabled.
+
 ## Assistant (`System -> Assistant`)
 
 The **Assistant** connects to a **self-hosted language model** you run yourself to answer plain-language questions about your **Lookup Archive** using read-only searches. It cannot modify DNS settings, blocking rules, or VPN profiles.

@@ -164,7 +164,7 @@ export function parseRrLine(raw: string) {
 }
 
 export interface SimResult {
-  event: Pick<QueryEvent, 'view' | 'listener' | 'rcode' | 'source' | 'rule' | 'list' | 'protection' | 'ms'> & {
+  event: Pick<QueryEvent, 'view' | 'listener' | 'rcode' | 'source' | 'rule' | 'list' | 'protection' | 'ms' | 'do' | 'cd' | 'ad' | 'ede'> & {
     route?: Pick<Route, 'tunnel_name' | 'relay' | 'resolver'>
   }
   dropped: boolean

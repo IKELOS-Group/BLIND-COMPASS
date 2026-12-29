@@ -208,15 +208,13 @@ func (s *shipper) run() {
 			flush()
 		case <-tick.C:
 			if s.client != nil && s.schemaWarning != "" && s.mode != model.HASecondary {
-				if _, err := s.client.do(s.ctx, addClientNameColumn(s.table), url.Values{}, nil, false); err == nil {
-					s.mu.Lock()
-					prev := s.schemaWarning
-					s.schemaWarning = ""
-					if s.local.lastError == prev {
-						s.local.lastError = ""
-					}
-					s.mu.Unlock()
+				warning := s.migrateColumns()
+				s.mu.Lock()
+				if s.local.lastError == s.schemaWarning {
+					s.local.lastError = warning
 				}
+				s.schemaWarning = warning
+				s.mu.Unlock()
 			}
 			if prune(l.spoolBytes) && s.client != nil && retryReady == nil && disk.first(s.destination) >= 0 {
 				schedule(0)
@@ -257,7 +255,7 @@ func (s *shipper) ensureSchema() error {
 	if _, err := s.client.do(s.ctx, createTable(s.table, s.cfg.RetentionDays), url.Values{}, nil, false); err != nil {
 		return err
 	}
-	_, columnErr := s.client.do(s.ctx, addClientNameColumn(s.table), url.Values{}, nil, false)
+	warning := s.migrateColumns()
 	// IF NOT EXISTS does not update an existing table. Reconcile its TTL on
 	// startup as well, since the setting may have changed while we were down.
 	params := url.Values{"materialize_ttl_after_modify": {"1"}}
@@ -265,14 +263,26 @@ func (s *shipper) ensureSchema() error {
 		return err
 	}
 	// A writer with narrower ALTER grants can still ship to the old schema.
-	if columnErr != nil {
-		warning := fmt.Errorf("cannot add Lookup Archive client_name column: %w", columnErr)
+	if warning != "" {
 		s.mu.Lock()
-		s.schemaWarning = warning.Error()
+		s.schemaWarning = warning
 		s.mu.Unlock()
-		s.note(warning)
+		s.note(errors.New(warning))
 	}
 	return nil
+}
+
+func (s *shipper) migrateColumns() string {
+	var warnings []string
+	for _, migration := range []struct{ name, sql string }{
+		{"client_name column", addClientNameColumn(s.table)},
+		{"DNSSEC columns", addDNSSECColumns(s.table)},
+	} {
+		if _, err := s.client.do(s.ctx, migration.sql, url.Values{}, nil, false); err != nil {
+			warnings = append(warnings, fmt.Sprintf("cannot add Lookup Archive %s: %v", migration.name, err))
+		}
+	}
+	return strings.Join(warnings, "; ")
 }
 
 func (s *shipper) insert(token string, payload []byte) error {

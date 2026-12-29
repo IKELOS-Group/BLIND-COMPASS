@@ -27,6 +27,10 @@ type Metrics struct {
 	queries *prometheus.CounterVec
 	latency prometheus.Histogram
 	blocked prometheus.Counter
+
+	verdicts                                      *prometheus.CounterVec
+	validationFetches, disjointRetries, badRoutes prometheus.Counter
+	backupAnswers                                 *prometheus.CounterVec
 }
 
 func NewMetrics(providers Providers) *Metrics {
@@ -43,8 +47,24 @@ func NewMetrics(providers Providers) *Metrics {
 		blocked: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "blind_compass_blocked_total", Help: "DNS queries blocked by policy.",
 		}),
+		verdicts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "blind_compass_dnssec_verdicts_total", Help: "Upstream answers validated, by verdict.",
+		}, []string{"status"}),
+		validationFetches: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "blind_compass_dnssec_fetches_total", Help: "DS and DNSKEY lookups made to validate answers.",
+		}),
+		disjointRetries: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "blind_compass_dnssec_disjoint_retries_total", Help: "Bogus answers retried on an operator-disjoint route.",
+		}),
+		badRoutes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "blind_compass_dnssec_routes_reported_total", Help: "Routes reported for data that failed validation.",
+		}),
+		backupAnswers: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "blind_compass_backup_route_answers_total", Help: "Lookups answered by a backup route, by reason.",
+		}, []string{"reason"}),
 	}
-	reg.MustRegister(m.queries, m.latency, m.blocked, newStatusCollector(providers))
+	reg.MustRegister(m.queries, m.latency, m.blocked, m.verdicts, m.validationFetches,
+		m.disjointRetries, m.badRoutes, m.backupAnswers, newStatusCollector(providers))
 	return m
 }
 
@@ -74,6 +94,38 @@ func (m *Metrics) ObserveQuery(view, source string, rcode int, transport string,
 	m.latency.Observe(elapsed.Seconds())
 	if source == model.SourceBlocked {
 		m.blocked.Inc()
+	}
+}
+
+// The DNSSEC counters are no-ops on a nil Metrics.
+
+func (m *Metrics) ObserveVerdict(status string) {
+	if m != nil {
+		m.verdicts.WithLabelValues(status).Inc()
+	}
+}
+
+func (m *Metrics) ObserveValidationFetch() {
+	if m != nil {
+		m.validationFetches.Inc()
+	}
+}
+
+func (m *Metrics) ObserveDisjointRetry() {
+	if m != nil {
+		m.disjointRetries.Inc()
+	}
+}
+
+func (m *Metrics) ObserveBackupAnswer(reason string) {
+	if m != nil {
+		m.backupAnswers.WithLabelValues(reason).Inc()
+	}
+}
+
+func (m *Metrics) ObserveReportedRoute() {
+	if m != nil {
+		m.badRoutes.Inc()
 	}
 }
 

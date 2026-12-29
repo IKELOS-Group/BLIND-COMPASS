@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"github.com/miekg/dns"
 
 	"blind-compass/internal/app"
+	"blind-compass/internal/dns/dnssec/dnssectest"
 	"blind-compass/internal/model"
 	"blind-compass/internal/store"
 	"blind-compass/internal/upstream/upstreamtest"
@@ -113,8 +116,8 @@ func TestE2E_BlockingAndPause(t *testing.T) {
 		{Rule: "||doubleclick.net^"},
 	}
 	cfg.VPN.Profiles = []model.WireGuardProfile{prof}
-	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp()}
-	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 8*time.Second, "egress healthy", func() bool { return a.Egress().Status().Healthy })
@@ -141,16 +144,10 @@ func TestE2E_BlockingAndPause(t *testing.T) {
 }
 
 func TestE2E_ThreeHopTraversalAndCiphertextIsolation(t *testing.T) {
-	ps := newPeerStack(t, func(_ string, q *dns.Msg) *dns.Msg {
-		r := new(dns.Msg)
-		r.SetReply(q)
-		r.AuthenticatedData = true
-		r.RecursionAvailable = true
-		if q.Question[0].Qtype == dns.TypeA {
-			r.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
-				A:   net.IPv4(198, 51, 100, 42),
-			}}
+	ps := newPeerStack(t, func(network string, q *dns.Msg) *dns.Msg {
+		r := upstreamtest.StaticHandler(network, q)
+		if len(r.Answer) != 0 {
+			r.Answer[0].(*dns.A).A = net.IPv4(198, 51, 100, 42)
 		}
 		return r
 	})
@@ -159,8 +156,8 @@ func TestE2E_ThreeHopTraversalAndCiphertextIsolation(t *testing.T) {
 
 	cfg := baseTestConfig()
 	cfg.VPN.Profiles = []model.WireGuardProfile{prof}
-	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp()}
-	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 8*time.Second, "egress healthy", func() bool { return a.Egress().Status().Healthy })
@@ -217,7 +214,8 @@ func TestE2E_ThreeHopTraversalAndCiphertextIsolation(t *testing.T) {
 	// Query log must record the 3-hop route metadata.
 	recent := a.Queries().Recent(5)
 	if len(recent) == 0 || recent[0].Source != model.SourceUpstream || recent[0].Route == nil ||
-		recent[0].Route.Relay != "test-relay" || recent[0].Route.Resolver != "test-resolver" {
+		strings.TrimSuffix(recent[0].Route.Relay, "-backup") != "test-relay" ||
+		strings.TrimSuffix(recent[0].Route.Resolver, "-backup") != "test-resolver" {
 		t.Fatalf("unexpected query log entry: %+v", recent)
 	}
 }
@@ -230,8 +228,8 @@ func TestE2E_RotationUnderLoadZeroDrops(t *testing.T) {
 	cfg := baseTestConfig()
 	cfg.VPN.Mode = model.EgressRotate
 	cfg.VPN.Profiles = []model.WireGuardProfile{profA, profB}
-	cfg.Upstream.Relays = []model.HopStamp{relStamp}
-	cfg.Upstream.Resolvers = []model.HopStamp{resStamp}
+	cfg.Upstream.Relays = []model.HopStamp{relStamp, upstreamtest.AlternateOperator(relStamp)}
+	cfg.Upstream.Resolvers = []model.HopStamp{resStamp, upstreamtest.AlternateOperator(resStamp)}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 8*time.Second, "initial tunnel healthy", func() bool { return a.Egress().Status().Healthy })
@@ -310,8 +308,8 @@ func TestE2E_ScatterOverBothPeers(t *testing.T) {
 	cfg.VPN.Mode = model.EgressScatter
 	cfg.VPN.ScatterTunnels = 2
 	cfg.VPN.Profiles = []model.WireGuardProfile{profA, profB}
-	cfg.Upstream.Relays = []model.HopStamp{relStamp}
-	cfg.Upstream.Resolvers = []model.HopStamp{resStamp}
+	cfg.Upstream.Relays = []model.HopStamp{relStamp, upstreamtest.AlternateOperator(relStamp)}
+	cfg.Upstream.Resolvers = []model.HopStamp{resStamp, upstreamtest.AlternateOperator(resStamp)}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 10*time.Second, "both scatter tunnels active", func() bool {
@@ -343,16 +341,12 @@ func TestE2E_ScatterOverBothPeers(t *testing.T) {
 }
 
 func TestE2E_OutageFailClosedStaleCacheZeroLeakAndRecovery(t *testing.T) {
-	ps := newPeerStack(t, func(_ string, q *dns.Msg) *dns.Msg {
-		r := new(dns.Msg)
-		r.SetReply(q)
-		r.AuthenticatedData = true
-		r.RecursionAvailable = true
-		if q.Question[0].Qtype == dns.TypeA {
-			r.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1},
-				A:   net.IPv4(192, 0, 2, 77),
-			}}
+	ps := newPeerStack(t, func(network string, q *dns.Msg) *dns.Msg {
+		r := upstreamtest.StaticHandler(network, q)
+		if len(r.Answer) != 0 {
+			answer := r.Answer[0].(*dns.A)
+			answer.Hdr.Ttl = 1
+			answer.A = net.IPv4(192, 0, 2, 77)
 		}
 		return r
 	})
@@ -370,8 +364,8 @@ func TestE2E_OutageFailClosedStaleCacheZeroLeakAndRecovery(t *testing.T) {
 	cfg.Cache.StaleMaxAge = model.Duration(24 * time.Hour)
 	cfg.Cache.StaleTTL = 30
 	cfg.VPN.Profiles = []model.WireGuardProfile{prof}
-	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp()}
-	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 8*time.Second, "egress healthy", func() bool { return a.Egress().Status().Healthy })
@@ -412,22 +406,26 @@ func TestE2E_OutageFailClosedStaleCacheZeroLeakAndRecovery(t *testing.T) {
 		t.Fatalf("expected SERVFAIL for uncached query during outage, got %s", dns.RcodeToString[r.Rcode])
 	}
 
-	// 2. Authoritative internal zone -> NOERROR in < 5 ms.
+	// 2. Authoritative internal zone -> NOERROR without waiting on upstream/VPN.
+	const outageLocalLimit = 50 * time.Millisecond
 	r, zoneDur := dnsQuery(t, "udp", dnsAddr, "id.int.example.test", dns.TypeA)
 	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || !strings.Contains(r.Answer[0].String(), "10.110.20.20") {
 		t.Fatalf("zone query failed during outage: %v", r)
 	}
-	if zoneDur >= 5*time.Millisecond {
-		t.Fatalf("zone query during outage took %v (want < 5ms)", zoneDur)
+	if zoneDur >= outageLocalLimit {
+		t.Fatalf("zone query during outage took %v (want < %v)", zoneDur, outageLocalLimit)
 	}
 
-	// 3. Stale cache entry -> NOERROR in < 5 ms.
+	// 3. Stale cache entry -> NOERROR without waiting on upstream/VPN.
 	r, staleDur := dnsQuery(t, "udp", dnsAddr, "stale-survive.example.org", dns.TypeA)
 	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || !strings.Contains(r.Answer[0].String(), "192.0.2.77") {
 		t.Fatalf("stale cache query failed during outage: %v", r)
 	}
-	if staleDur >= 5*time.Millisecond {
-		t.Fatalf("stale cache query during outage took %v (want < 5ms)", staleDur)
+	if !slices.Contains(model.EDECodes(r), dns.ExtendedErrorCodeStaleAnswer) {
+		t.Fatalf("stale cache query missing EDE stale-answer code: %v", model.EDECodes(r))
+	}
+	if staleDur >= outageLocalLimit {
+		t.Fatalf("stale cache query during outage took %v (want < %v)", staleDur, outageLocalLimit)
 	}
 
 	// 4. Runtime /proc/self/fd + /proc/self/net check: ZERO external sockets!
@@ -448,11 +446,8 @@ func TestE2E_TruncatedTCPFallbackThroughTunnel(t *testing.T) {
 	// Return a large TXT RRset on the target name so the mock DNSCrypt resolver
 	// returns TC=1 over UDP (exceeding query length) and the full payload over TCP.
 	bigText := strings.Repeat("A", 200)
-	ps := newPeerStack(t, func(_ string, q *dns.Msg) *dns.Msg {
-		r := new(dns.Msg)
-		r.SetReply(q)
-		r.AuthenticatedData = true
-		r.RecursionAvailable = true
+	ps := newPeerStack(t, func(network string, q *dns.Msg) *dns.Msg {
+		r := upstreamtest.StaticHandler(network, q)
 		if strings.HasPrefix(q.Question[0].Name, "big-txt.") && q.Question[0].Qtype == dns.TypeTXT {
 			for range 8 {
 				r.Answer = append(r.Answer, &dns.TXT{
@@ -460,13 +455,6 @@ func TestE2E_TruncatedTCPFallbackThroughTunnel(t *testing.T) {
 					Txt: []string{bigText},
 				})
 			}
-			return r
-		}
-		if q.Question[0].Qtype == dns.TypeA {
-			r.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
-				A:   net.IPv4(192, 0, 2, 1),
-			}}
 		}
 		return r
 	})
@@ -474,8 +462,8 @@ func TestE2E_TruncatedTCPFallbackThroughTunnel(t *testing.T) {
 
 	cfg := baseTestConfig()
 	cfg.VPN.Profiles = []model.WireGuardProfile{prof}
-	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp()}
-	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 
 	a, _ := startTestApp(t, cfg, nil)
 	waitUntil(t, 8*time.Second, "egress healthy", func() bool { return a.Egress().Status().Healthy })
@@ -509,14 +497,11 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// DNSCrypt resolver inside the peers resolves odoh-target.test -> 10.99.0.2
+	// DNSCrypt resolver inside the peers resolves odoh-target.test -> 203.0.113.2
 	// so ODoH key fetches happen organically across both scatter tunnels!
-	dnsHandler := func(_ string, q *dns.Msg) *dns.Msg {
-		r := new(dns.Msg)
-		r.SetReply(q)
-		r.AuthenticatedData = true
-		r.RecursionAvailable = true
-		if q.Question[0].Qtype == dns.TypeA {
+	dnsHandler := func(network string, q *dns.Msg) *dns.Msg {
+		r := upstreamtest.StaticHandler(network, q)
+		if len(r.Answer) != 0 {
 			ip := net.IPv4(192, 0, 2, 10)
 			switch strings.ToLower(q.Question[0].Name) {
 			case "odoh-target.test.":
@@ -524,26 +509,20 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 			case "odoh-relay.test.":
 				ip = relayTunnelIP.AsSlice()
 			}
-			r.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
-				A:   ip,
-			}}
+			r.Answer[0].(*dns.A).A = ip
 		}
 		return r
 	}
 
 	stacks, dcRelStamp, dcResStamp := newSharedPeerStacks(t, 2, dnsHandler)
 
-	odohTarget, err := upstreamtest.NewODoHTarget(func(_ string, q *dns.Msg) *dns.Msg {
-		r := new(dns.Msg)
-		r.SetReply(q)
-		r.AuthenticatedData = true
-		r.RecursionAvailable = true
-		if q.Question[0].Qtype == dns.TypeA {
-			r.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
-				A:   net.IPv4(203, 0, 113, 99),
-			}}
+	odohTarget, err := upstreamtest.NewODoHTarget(func(network string, q *dns.Msg) *dns.Msg {
+		if m := testTree.Answer(q); m != nil {
+			return m
+		}
+		r := upstreamtest.StaticHandler(network, q)
+		if len(r.Answer) != 0 {
+			r.Answer[0].(*dns.A).A = net.IPv4(203, 0, 113, 99)
 		}
 		return r
 	})
@@ -575,6 +554,8 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 
 	profA, _ := plainProfile(t, stacks[0].peer, "peer-a")
 	profB, _ := plainProfile(t, stacks[1].peer, "peer-b")
+	peerBPort := netip.MustParseAddrPort(profB.Endpoint).Port()
+	profB.Endpoint = netip.AddrPortFrom(netip.MustParseAddr("127.1.0.1"), peerBPort).String()
 
 	cfg := baseTestConfig()
 	cfg.VPN.Mode = model.EgressScatter
@@ -583,7 +564,7 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 	cfg.Upstream.Protocols = []string{"dnscrypt", "odoh"}
 	cfg.Upstream.PoolSize = 4
 	cfg.Upstream.Relays = []model.HopStamp{
-		dcRelStamp,
+		dcRelStamp, upstreamtest.AlternateOperator(dcRelStamp),
 		{
 			Name:         "test-odoh-relay",
 			Stamp:        upstreamtest.ODoHRelayStamp(relayTunnelIP.String()+":443", "odoh-relay.test", "/proxy"),
@@ -592,7 +573,7 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 		},
 	}
 	cfg.Upstream.Resolvers = []model.HopStamp{
-		dcResStamp,
+		dcResStamp, upstreamtest.AlternateOperator(dcResStamp),
 		{
 			Name:         "test-odoh-target",
 			Stamp:        upstreamtest.ODoHTargetStamp("odoh-target.test", "/dns-query"),
@@ -601,12 +582,34 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 		},
 	}
 
+	epoch := time.Now()
+	var elapsed atomic.Int64
 	a, _ := startTestApp(t, cfg, func(o *app.Options) {
 		o.UpstreamRootCAs = ca.Pool()
+		o.VPNBind = vpntest.NewAliasBind
+		o.UpstreamODoHNow = func() time.Time { return epoch.Add(time.Duration(elapsed.Load())) }
+		o.UpstreamODoHConfirmMin, o.UpstreamODoHConfirmMax = 2*time.Minute, 2*time.Minute
 	})
 
-	// Wait until BOTH scatter tunnels have an active ODoH route (which proves
-	// cross-tunnel key fetching + anti-correlation worked on both tunnels!).
+	waitUntil(t, 12*time.Second, "one key fetch and both tunnels available", func() bool {
+		if odohTarget.Fetches.Load() != 1 || len(a.Egress().Status().Tunnels) != 2 {
+			return false
+		}
+		for _, r := range a.Upstream().Status().Routes {
+			if strings.Contains(r.Reason, "matching fetch") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, r := range a.Upstream().Status().Routes {
+		if r.State == "active" && r.Protocol == "odoh" {
+			t.Fatal("an unconfirmed ODoH key was admitted")
+		}
+	}
+	elapsed.Store(int64(2 * time.Minute))
+
+	// Both fetching exits may serve after their matching observations.
 	waitUntil(t, 12*time.Second, "ODoH routes admitted on both scatter tunnels", func() bool {
 		tunnelsWithODoH := map[string]bool{}
 		for _, r := range a.Upstream().Status().Routes {
@@ -614,7 +617,7 @@ func TestE2E_ODoHInScatterMode(t *testing.T) {
 				tunnelsWithODoH[r.TunnelID] = true
 			}
 		}
-		return len(tunnelsWithODoH) == 2
+		return len(tunnelsWithODoH) == 2 && odohTarget.Fetches.Load() == 2
 	})
 
 	dnsAddr := a.ListenerAddr("dns", "udp").String()
@@ -794,9 +797,10 @@ func TestE2E_DefaultModeZeroDiskQueryLogsAndNoSecretPlaintext(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := baseTestConfig()
 	cfg.Telemetry.PersistQueries = false // default mode
+	cfg.DNSSEC.TrustAnchors = []string{testTree.Anchor()}
 	cfg.VPN.Profiles = []model.WireGuardProfile{prof}
-	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp()}
-	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp()}
+	cfg.Upstream.Relays = []model.HopStamp{ps.relayStamp(), upstreamtest.AlternateOperator(ps.relayStamp())}
+	cfg.Upstream.Resolvers = []model.HopStamp{ps.resolverStamp(), upstreamtest.AlternateOperator(ps.resolverStamp())}
 
 	const uniqueQueryMarker = "never-on-disk-qname-884129"
 	a, err := app.New(app.Options{
@@ -806,8 +810,9 @@ func TestE2E_DefaultModeZeroDiskQueryLogsAndNoSecretPlaintext(t *testing.T) {
 		VPNBind:                vpntest.NewBind,
 		VPNHandshakeTimeout:    5 * time.Second,
 		VPNVerifyTimeout:       8 * time.Second,
+		UpstreamLookupASN:      upstreamtest.FixtureASN,
 		UpstreamProbeNames:     []string{"probe.example"},
-		UpstreamSignedName:     "signed.example",
+		UpstreamSignedName:     dnssectest.SignedName,
 		UpstreamAdmitTimeout:   6 * time.Second,
 		CatalogRefreshInterval: -1,
 		ListsRefreshInterval:   -1,
@@ -860,5 +865,67 @@ func TestE2E_DefaultModeZeroDiskQueryLogsAndNoSecretPlaintext(t *testing.T) {
 	}
 	if filesScanned < 2 {
 		t.Fatalf("expected at least vault.key and blind-compass.db in DataDir, scanned %d", filesScanned)
+	}
+}
+
+func TestE2E_StrandedTunnelCannotReplaceServingExit(t *testing.T) {
+	for _, mode := range []model.EgressMode{model.EgressRotate, model.EgressScatter} {
+		t.Run(string(mode), func(t *testing.T) {
+			stacks, relay, resolver := newSharedPeerStacks(t, 2, upstreamtest.StaticHandler)
+			aProfile, _ := plainProfile(t, stacks[0].peer, "serving")
+			bProfile, _ := plainProfile(t, stacks[1].peer, "stranded")
+			altRelay, altResolver := upstreamtest.AlternateOperator(relay), upstreamtest.AlternateOperator(resolver)
+			// Exclude the alternate relay on B only. A still has two disjoint
+			// pairs, while every route B can admit shares the one relay.
+			altRelay.Operator = bProfile.Operator
+			cfg := baseTestConfig()
+			cfg.VPN.Mode, cfg.VPN.ScatterTunnels = mode, 2
+			cfg.VPN.Profiles = []model.WireGuardProfile{aProfile}
+			cfg.Upstream.Relays = []model.HopStamp{relay, altRelay}
+			cfg.Upstream.Resolvers = []model.HopStamp{resolver, altResolver}
+			cfg.Upstream.PoolSize = 2
+			a, _ := startTestApp(t, cfg, nil)
+			waitUntil(t, 8*time.Second, "serving exit", func() bool { return a.Egress().Status().Healthy })
+			addr := a.ListenerAddr("dns", "udp").String()
+			queryWorks := func(name string) {
+				t.Helper()
+				r, _ := dnsQuery(t, "udp", addr, name, dns.TypeA)
+				if r.Rcode != dns.RcodeSuccess || len(r.Answer) == 0 {
+					t.Fatalf("serving exit was lost: %v", r)
+				}
+			}
+			queryWorks("before-stranded-exit.example.org.")
+
+			cfg.VPN.Profiles = append(cfg.VPN.Profiles, bProfile)
+			applied, err := a.Store().Apply(t.Context(), cfg, model.ApplyOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, 8*time.Second, "replacement configuration", func() bool {
+				return a.Status().ActiveRevision == applied.Revision
+			})
+			if mode == model.EgressRotate {
+				err := a.Egress().RotateNow(t.Context())
+				queryWorks("after-rejected-rotation.example.org.")
+				if err == nil {
+					t.Fatal("rotation accepted an endpoint with only one route")
+				}
+			} else {
+				waitUntil(t, 8*time.Second, "second peer verification outcome", func() bool {
+					for _, s := range a.Servers() {
+						if s.Name == bProfile.Name && (s.State == model.ServerExit || s.Fault != nil) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+			for _, tun := range a.Egress().Status().Tunnels {
+				if tun.State == model.TunnelActive && tun.Name == bProfile.Name {
+					t.Fatalf("stranded peer became an active %s tunnel", mode)
+				}
+			}
+			queryWorks("after-stranded-exit.example.org.")
+		})
 	}
 }

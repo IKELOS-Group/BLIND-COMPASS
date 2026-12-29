@@ -84,6 +84,9 @@ func (c *Config) EachSecret(fn func(path, aad string, s Secret) (Secret, error))
 // Other slices are shared: treat a loaded Config as immutable.
 func (c *Config) Clone() *Config {
 	out := *c
+	if c.Upstream.ODoHShare != nil {
+		out.Upstream.ODoHShare = new(*c.Upstream.ODoHShare)
+	}
 	out.VPN.Profiles = slices.Clone(c.VPN.Profiles)
 	if c.VPN.Mullvad != nil {
 		m := *c.VPN.Mullvad
@@ -102,6 +105,7 @@ func (c *Config) Clone() *Config {
 		r.AllowedGroups = slices.Clone(r.AllowedGroups)
 	}
 	out.Protections.Enabled = slices.Clone(c.Protections.Enabled)
+	out.DNSSEC = c.DNSSEC.Clone()
 	if len(c.ReverseResolvers) > 0 {
 		out.ReverseResolvers = make([]ReverseResolverConfig, len(c.ReverseResolvers))
 		for i, r := range c.ReverseResolvers {

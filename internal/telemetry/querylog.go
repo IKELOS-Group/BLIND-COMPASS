@@ -264,6 +264,7 @@ func pruneQueryLog(logs int, file *os.File, cutoff time.Time) (*os.File, error) 
 
 func cloneEvent(event model.QueryEvent) model.QueryEvent {
 	event.Answers = slices.Clone(event.Answers)
+	event.EDE = slices.Clone(event.EDE)
 	if event.Route != nil {
 		route := *event.Route
 		event.Route = &route

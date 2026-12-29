@@ -335,6 +335,7 @@ function Kpis({ result, series, span }: { result: OverviewResult; series: Overvi
         {span}
         {minutes >= 1 && ` · ${(t.total / minutes).toLocaleString(undefined, { maximumFractionDigits: 1 })}/min`}
         {` · ${count(t.upstream)} upstream · ${count(t.authoritative)} authoritative`}
+        {result.dnssec_available && <span class="block">{count(t.secure ?? 0)} validated secure · {count(t.bogus ?? 0)} bogus</span>}
       </Kpi>
       <Kpi title="Blocked Lookups" value={count(t.blocked)} share={percent(t.blocked, t.total)} values={series.map((b) => b.blocked)} color="var(--color-bad)">
         {count(t.blocked_by_lists_rules)} lists &amp; rules · {count(t.blocked_by_protections)} Protections
@@ -379,6 +380,12 @@ function Activity({ result, series }: { result: OverviewResult; series: Overview
               <span class="text-muted font-mono">{count(series.reduce((n, b) => n + b[o.field], 0))}</span>
             </li>
           ))}
+          {result.dnssec_available && (
+            <li class="flex items-center gap-1.5">
+              <span aria-hidden="true" class="bg-warn h-0.5 w-3" />
+              DNSSEC bogus <span class="text-muted font-mono">{count(t.bogus ?? 0)}</span>
+            </li>
+          )}
         </ul>
       </header>
       <div class="px-3.5 py-2.5">
@@ -388,14 +395,14 @@ function Activity({ result, series }: { result: OverviewResult; series: Overview
           <>
             <p class="text-muted mb-1 font-mono text-xs">peak {count(max)} per bucket</p>
             <svg viewBox="0 0 1000 160" preserveAspectRatio="none" class="border-line-strong block h-40 w-full border-b" role="img"
-              aria-label={`${count(t.total)} lookups over time, ${count(t.blocked)} blocked, ${count(t.failed + t.refused)} failed`}>
+              aria-label={`${count(t.total)} lookups over time, ${count(t.blocked)} blocked, ${count(t.failed + t.refused)} failed${result.dnssec_available ? `, ${count(t.bogus ?? 0)} DNSSEC bogus` : ''}`}>
               {series.map((b, i) => {
                 let top = 160
                 const parts = outcomes.filter((o) => b[o.field] > 0)
                 return (
                   <g key={b.at}>
                     <title>
-                      {`${new Date(b.at).toLocaleString()}\nTotal: ${count(b.total)} · mean ${b.avg_ms.toFixed(1)} ms${parts.map((o) => `\n${o.label}: ${count(b[o.field])}`).join('')}`}
+                      {`${new Date(b.at).toLocaleString()}\nTotal: ${count(b.total)} · mean ${b.avg_ms.toFixed(1)} ms${parts.map((o) => `\n${o.label}: ${count(b[o.field])}`).join('')}${result.dnssec_available ? `\nDNSSEC bogus: ${count(b.bogus ?? 0)}` : ''}`}
                     </title>
                     {/* The whole slot answers a hover, not only the drawn bar. */}
                     <rect x={i * slot} y={0} width={slot} height={160} fill="transparent" />
@@ -406,6 +413,12 @@ function Activity({ result, series }: { result: OverviewResult; series: Overview
                     })}
                   </g>
                 )
+              })}
+              {result.dnssec_available && series.map((b, i) => {
+                if (!b.bogus) return null
+                const y = 160 - (b.bogus / max) * 158
+                return <path key={b.at} d={`M${i * slot + slot * 0.11} ${y}h${slot * 0.78}`}
+                  stroke="var(--color-warn)" stroke-width="2" vector-effect="non-scaling-stroke" pointer-events="none" />
               })}
             </svg>
             <div class="text-muted mt-1 flex justify-between gap-2 font-mono text-xs">

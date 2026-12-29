@@ -22,8 +22,14 @@ func routeFault(r *model.RouteReport) *connectionFault {
 	}
 	rejected := r.Tested - r.Admitted
 	switch {
+	case r.Fault == model.FaultVPNNetworkUnknown:
+		f.Code, f.Detail = r.Fault, "the VPN endpoint ASN is unknown"
+	case r.Fault == model.FaultVPNNetworkOverlap:
+		f.Code, f.Detail = r.Fault, "the VPN endpoint shares a network with every otherwise eligible route"
 	case r.Eligible == 0:
 		f.Code, f.Detail = model.FaultFewOperators, "the hop rules leave no eligible relay and resolver pairs"
+	case r.Admitted > 0 && r.Fault == model.FaultInsufficientDisjointRoutes:
+		f.Code, f.Detail = r.Fault, "route verification did not admit an operator-disjoint pair"
 	case r.TooSlow > 0 && r.TooSlow >= rejected-r.TooSlow:
 		f.Code, f.Detail = model.FaultSlowRoutes, "too many routes exceeded the latency limit"
 	}

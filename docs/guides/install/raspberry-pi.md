@@ -51,7 +51,7 @@ Follow the same [Docker Compose](docker-compose.md) steps on your Raspberry Pi:
 
 ## Performance note
 
-If your Pi is far from your chosen VPN exit or route latency exceeds the default `90 ms` (`upstream.max_rtt_ms`), routes may be quarantined. Pick a closer VPN city/country or adjust `max_rtt_ms` in [Connection diagnostics](../vpn/diagnostics.md).
+If your Pi is far from your chosen VPN exit or route latency exceeds the default `90 ms` (`upstream.max_rtt_ms`), slower routes within `upstream.backup_max_rtt_ms` (default `600 ms`) can still act as **Backup Routes** for retries and last-resort failover, while a tunnel needs at least one primary route under `max_rtt_ms` to serve normally. Pick a closer VPN city/country or adjust the latency limits in [Connection diagnostics](../vpn/diagnostics.md#tune-the-latency-limits).
 
 ## Verification
 

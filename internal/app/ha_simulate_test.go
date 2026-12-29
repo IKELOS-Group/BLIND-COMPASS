@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"net"
 	"testing"
 	"time"
 
@@ -38,17 +37,14 @@ func apply(t *testing.T, a *App, cfg *model.Config) {
 func TestApp_HAPairServesPrimaryZones(t *testing.T) {
 	const token = "cluster-token-for-tests-0123456789"
 	pc := testConfig("127.0.0.1:0")
-	// The store refuses port 0 for HA, so borrow a free port.
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The store refuses port 0 for HA, so borrow a free non-ephemeral port.
+	free := listenNonEphemeral(t)
 	free.Close()
 	pc.HA = model.HAConfig{Mode: model.HAPrimary, ListenAddress: free.Addr().String(), Token: token}
 	primary := startWith(t, pc)
 	pem := primary.HAStatus().CAPEM
 	if pem == "" {
-		t.Fatal("primary does not expose its certificate")
+		t.Fatalf("primary does not expose its certificate (config_error=%q)", primary.Status().ConfigError)
 	}
 
 	sc := testConfig("127.0.0.1:0")

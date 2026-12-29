@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"blind-compass/internal/dns/cache"
+	"blind-compass/internal/dns/dnssec"
 	"blind-compass/internal/model"
 	"blind-compass/internal/telemetry"
 	"github.com/miekg/dns"
@@ -33,6 +34,8 @@ type Components struct {
 	Upstream   model.UpstreamResolver
 	Log        model.QueryLog
 	Metrics    *telemetry.Metrics
+	// Validator checks upstream answers with DNSSEC; nil trusts the resolver.
+	Validator *dnssec.Validator
 }
 
 type Pipeline struct {
@@ -55,7 +58,7 @@ type query struct {
 	view    model.ViewConfig
 	event   model.QueryEvent
 	opt     *dns.OPT
-	ede     *dns.EDNS0_EDE
+	ede     []uint16
 	chased  [maxCNAMEHops + 1]string
 	// exempt is set once a local zone or a custom rewrite chose the name being
 	// resolved, which the answer checks never second-guess.
@@ -82,6 +85,10 @@ func (p *Pipeline) Handle(ctx context.Context, req model.QueryRequest) (*dns.Msg
 	code := -1
 	if msg != nil {
 		q.finish(msg)
+		q.event.AD = msg.AuthenticatedData
+		if q.opt != nil {
+			q.event.EDE = q.ede
+		}
 		code = msg.Rcode
 		for _, rr := range msg.Answer {
 			q.event.Answers = append(q.event.Answers, rr.String())
@@ -117,6 +124,7 @@ func (q *query) handle(ctx context.Context) *dns.Msg {
 		return q.local(dns.RcodeFormatError, model.SourceFailed)
 	}
 	q.opt = in.IsEdns0()
+	q.event.DO, q.event.CD = q.opt != nil && q.opt.Do(), in.CheckingDisabled
 	if len(in.Question) == 1 {
 		q.event.Name = in.Question[0].Name
 		q.event.Type = dns.Type(in.Question[0].Qtype).String()
@@ -139,6 +147,10 @@ func (q *query) handle(ctx context.Context) *dns.Msg {
 		return q.local(dns.RcodeBadVers, model.SourceFailed)
 	}
 	question.Name = name
+	// NXNAME is a signal inside denial records, never a question (RFC 9824).
+	if q.Validator != nil && question.Qtype == dns.TypeNXNAME {
+		return q.local(dns.RcodeFormatError, model.SourceFailed)
+	}
 
 	if q.Classifier == nil {
 		return q.local(dns.RcodeRefused, model.SourceRefused)
@@ -340,6 +352,8 @@ func (q *query) chase(ctx context.Context, ask dns.Question, out *dns.Msg, targe
 		out.Answer, out.Ns, out.Extra = nil, nil, nil
 		return out
 	}
+	// The reply now includes local records, which were not validated.
+	q.event.Verdict = ""
 	if q.event.Source != model.SourceBlocked {
 		q.event.Source, q.event.Rule, q.event.List = source, rule, list
 	}
@@ -355,23 +369,34 @@ func (q *query) cnameFailure() *dns.Msg {
 func (q *query) upstream(ctx context.Context, ask dns.Question) *dns.Msg {
 	in := new(dns.Msg).SetQuestion(ask.Name, ask.Qtype)
 	in.CheckingDisabled = q.request.Msg.CheckingDisabled
-	in.SetEdns0(maxUDPSize, q.opt != nil && q.opt.Do())
+	in.AuthenticatedData = !in.CheckingDisabled
+	// Validation needs the signatures, whatever the client asked for. That also
+	// lets clients with and without DO share one fetch and cache entry.
+	validate := q.Validator != nil && !in.CheckingDisabled
+	in.SetEdns0(maxUDPSize, validate || q.opt != nil && q.opt.Do())
 
 	var resolve cache.Resolver
 	if q.Upstream != nil {
-		resolve = q.Upstream.Resolve
+		resolve = validating{upstream: q.Upstream, metrics: q.Metrics}.unvalidated
+		if q.Validator != nil {
+			resolve = validating{validator: q.Validator, upstream: q.Upstream, metrics: q.Metrics}.Resolve
+		}
 	}
 	var (
 		out   *dns.Msg
 		route model.RouteInfo
 		state cache.State
 		err   error
+
+		validation model.Validation
 	)
 	switch {
-	case q.Cache != nil:
-		out, route, state, err = q.Cache.Resolve(ctx, q.view.Name, in, resolve)
+	case q.Cache != nil && !q.request.BypassCache:
+		out, route, validation, state, err = q.Cache.ResolveValidated(ctx, q.view.Name, in, resolve)
 	case resolve != nil:
-		out, route, err = resolve(ctx, in.Copy())
+		vctx, slot := cache.WithValidation(ctx)
+		out, route, err = resolve(vctx, in.Copy())
+		validation = *slot
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -388,6 +413,8 @@ func (q *query) upstream(ctx context.Context, ask dns.Question) *dns.Msg {
 	switch {
 	case errors.Is(err, model.ErrNoEgress):
 		q.event.Error = "no verified VPN egress available"
+	case errors.Is(err, cache.ErrBusy):
+		q.event.Error = "too many lookups in flight"
 	case errors.Is(err, model.ErrNoRoute):
 		q.event.Error = "no admitted upstream route available"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -410,23 +437,17 @@ func (q *query) upstream(ctx context.Context, ask dns.Question) *dns.Msg {
 		return q.local(dns.RcodeServerFailure, model.SourceFailed)
 	}
 
-	if opt := out.IsEdns0(); opt != nil {
-		for _, option := range opt.Option {
-			if ede, ok := option.(*dns.EDNS0_EDE); ok {
-				q.setEDE(ede.InfoCode)
-				break
-			}
-		}
-	}
+	q.event.Verdict = validation.Verdict
+	q.ede = model.EDECodes(out)
 	switch state {
 	case cache.Fresh:
 		q.event.Source = model.SourceCache
 	case cache.Stale:
 		q.event.Source = model.SourceStale
 		if out.Rcode == dns.RcodeNameError {
-			q.setEDE(dns.ExtendedErrorCodeStaleNXDOMAINAnswer)
+			q.ede = append(q.ede, dns.ExtendedErrorCodeStaleNXDOMAINAnswer)
 		} else {
-			q.setEDE(dns.ExtendedErrorCodeStaleAnswer)
+			q.ede = append(q.ede, dns.ExtendedErrorCodeStaleAnswer)
 		}
 	default:
 		q.event.Source = model.SourceUpstream
@@ -434,25 +455,36 @@ func (q *query) upstream(ctx context.Context, ask dns.Question) *dns.Msg {
 	if out.Rcode == dns.RcodeServerFailure {
 		q.event.Source = model.SourceFailed
 		q.event.Error = "upstream returned SERVFAIL"
-		if q.ede == nil {
-			if state == cache.Fresh {
-				q.setEDE(dns.ExtendedErrorCodeCachedError)
-			} else {
-				q.setEDE(dns.ExtendedErrorCodeOther)
-			}
+		if state == cache.Fresh {
+			q.ede = append(q.ede, dns.ExtendedErrorCodeCachedError)
+		} else if len(q.ede) == 0 {
+			q.setEDE(dns.ExtendedErrorCodeOther)
 		}
 	}
+	switch {
+	case validation.Verdict != model.VerdictBogus:
+	case validation.Transient:
+		q.event.Error = "DNSSEC validation material could not be fetched"
+	default:
+		q.event.Error = "DNSSEC validation failed: " + validation.Reason
+	}
 	out.Authoritative = false
+	if q.Validator != nil {
+		// A stale reply is never marked authentic.
+		clientView(out, q.request.Msg, ask.Qtype, validation.Verdict == model.VerdictSecure && state != cache.Stale)
+	} else if !q.request.Msg.AuthenticatedData && (q.opt == nil || !q.opt.Do()) {
+		out.AuthenticatedData = false
+	}
 	return out
 }
 
 func (q *query) local(rcode int, source string) *dns.Msg {
-	q.event.Source = source
+	q.event.Source, q.event.Verdict = source, ""
 	return &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: rcode}}
 }
 
 func (q *query) setEDE(code uint16) {
-	q.ede = &dns.EDNS0_EDE{InfoCode: code}
+	q.ede = []uint16{code}
 }
 
 func validEDNS(in *dns.Msg) bool {
@@ -499,8 +531,9 @@ func (q *query) finish(out *dns.Msg) {
 	if q.opt != nil {
 		out.Extra = out.Extra[:len(out.Extra):len(out.Extra)]
 		out.SetEdns0(maxUDPSize, q.opt.Do())
-		if q.ede != nil {
-			out.IsEdns0().Option = []dns.EDNS0{q.ede}
+		opt := out.IsEdns0()
+		for _, code := range q.ede {
+			opt.Option = append(opt.Option, &dns.EDNS0_EDE{InfoCode: code})
 		}
 	} else if out.Rcode > 15 {
 		out.Rcode = dns.RcodeServerFailure
@@ -540,7 +573,8 @@ func canonicalName(name string) (string, bool) {
 
 func (q *query) special(ask dns.Question) *dns.Msg {
 	rcode, local := specialRcode(ask.Name)
-	if !local {
+	do := q.opt != nil && q.opt.Do()
+	if !local || zoneLookup(ask, do, q.request.Msg.CheckingDisabled) {
 		return nil
 	}
 	out := q.local(rcode, model.SourceAuth)
@@ -556,14 +590,34 @@ func (q *query) special(ask dns.Question) *dns.Msg {
 	return out
 }
 
+// zoneLookup reports a query about a top-level zone, which goes upstream though
+// other single-label names are kept here. DS and DNSKEY always do; NS and SOA
+// only for a client that shows it is validating, with DO or CD.
+func zoneLookup(ask dns.Question, do, cd bool) bool {
+	if dns.CountLabel(ask.Name) != 1 || ask.Name == "localhost." {
+		return false
+	}
+	if _, local := localZones[ask.Name]; local {
+		return false
+	}
+	switch ask.Qtype {
+	case dns.TypeDS, dns.TypeDNSKEY:
+		return true
+	case dns.TypeNS, dns.TypeSOA:
+		return do || cd
+	}
+	return false
+}
+
 // IsLocalName checks the pipeline's special-use handling and configured zone
 // boundaries without selecting a view or running the query.
-func IsLocalName(name string, zones []model.ZoneConfig) bool {
-	name, ok := canonicalName(name)
+func IsLocalName(question dns.Question, do, cd bool, zones []model.ZoneConfig) bool {
+	name, ok := canonicalName(question.Name)
 	if !ok {
 		return true
 	}
-	if _, local := specialRcode(name); local {
+	question.Name = name
+	if _, local := specialRcode(name); local && !zoneLookup(question, do, cd) {
 		return true
 	}
 	for _, z := range zones {

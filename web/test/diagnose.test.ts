@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { changes, duration, outcome, seconds } from '../src/logic/changes.ts'
 import { diagnose, newMullvad, type Input } from '../src/logic/diagnose.ts'
 import { onRefresh } from '../src/logic/refresh.ts'
-import { retryLine } from '../src/logic/trace.ts'
+import { chainLines, retryLine, retrySteps } from '../src/logic/trace.ts'
 import type { Fault, Location, Route, RouteReport, Settings } from '../src/logic/types.ts'
 
 const city = (city: string, city_name: string, relays: number, owned: number, latitude: number, longitude: number): Location => ({
@@ -20,7 +20,7 @@ const settings = (): Settings => ({
     mullvad: { ...newMullvad(), private_key: '<redacted>', addresses: ['10.64.0.2/32'], cities: ['dal', 'txc', 'hou'] },
   },
   upstream: {
-    hops: '3-hop', protocols: ['dnscrypt'], pool_size: 6, max_rtt_ms: 90, retry_after: '1.2s', require_dnssec: false,
+    hops: '3-hop', protocols: ['dnscrypt'], pool_size: 6, max_rtt_ms: 90, backup_max_rtt_ms: 600, retry_after: '1.2s',
     require_distinct_jurisdictions: false, exclude_operators: null, resolvers: null, relays: null, exclusive: false,
   },
 })
@@ -103,6 +103,37 @@ test('slow routes raise the limit to just above the fastest', () => {
   assert.deepEqual(fixes(i), ['Raise the limit to 120 ms'])
 })
 
+test('raising the latency limit past the backup limit raises both', () => {
+  const i = failed({ code: 'slow_routes', routes: { eligible: 9, tested: 6, admitted: 0, too_slow: 6, lossy: 0, no_dnssec: 0, failed: 0, best_ms: 700, limit_ms: 90 } })
+  const fix = diagnose(i).problem!.fixes[0]
+  assert.ok(fix.kind === 'draft')
+  const { upstream } = fix.apply(i.settings)
+  assert.deepEqual([upstream.max_rtt_ms, upstream.backup_max_rtt_ms], [710, 710])
+})
+
+test('separation faults explain why a tunnel cannot serve', () => {
+  for (const [code, explanation] of [
+    ['insufficient_disjoint_routes', /two routes, and no operator may appear in both of them in any role/],
+    ['vpn_network_unknown', /VPN endpoint address was not found in the built-in network table/],
+    ['vpn_network_overlap', /VPN endpoint shares a network with every otherwise eligible route/],
+  ] as const) {
+    const report = { ...none, fault: code, admitted: 1 }
+    for (const i of [failed({ code, routes: report }), input({ ...up, stranded: { t1: report } })]) {
+      assert.equal(states(i), 'ok ok ok bad wait', code)
+      assert.equal(diagnose(i).problem?.step, 'routes')
+      assert.match(diagnose(i).problem!.sentence, explanation)
+    }
+  }
+})
+
+test('ODoH share and pool size changes name their new values', () => {
+  const saved = settings()
+  const draft = settings()
+  draft.upstream.odoh_share = 0
+  draft.upstream.pool_size = 2
+  assert.deepEqual(changes(saved, draft, locations), ['ODoH share: 50% → 0%', 'Routes per tunnel: 6 → 2'])
+})
+
 test('latency advice distinguishes slow routes from lost probes', () => {
   const i = failed({ code: 'slow_routes', routes: { eligible: 9, tested: 6, admitted: 0, too_slow: 4, lossy: 2, no_dnssec: 0, failed: 0, best_ms: 90.4, limit_ms: 90 } })
   assert.match(diagnose(i).problem!.sentence, /4 routes exceeded the 90 ms limit. The fastest of those took 91 ms/)
@@ -155,6 +186,15 @@ test('one of two scatter exits without a route is not all green', () => {
   assert.equal(saved.text, 'Saved, but 1 of 2 exits has no usable route, so some lookups fail.')
 })
 
+test('an exit answering from a backup route is said to be doing so, not to be failing', () => {
+  const report = { eligible: 9, tested: 3, admitted: 1, too_slow: 0, lossy: 2, no_dnssec: 0, failed: 0, best_ms: 200, limit_ms: 90 }
+  const i = input({ ...up, stranded: { t1: { ...report, fault: 'insufficient_disjoint_routes', backup_only: true } } })
+  const d = diagnose(i)
+  assert.equal(states(i), 'ok ok ok busy ok')
+  assert.equal(d.steps[3].value, 'Serving from backup route only')
+  assert.equal(d.problem, undefined)
+})
+
 test('direct egress is working DNS without a VPN', () => {
   const direct = { ...tunnel, id: 'direct', name: 'direct' }
   const i = input({ egress: { ...up.egress, direct_egress_allowed: true, tunnels: [direct] }, routes: [{ ...route, tunnel_id: 'direct' }] })
@@ -195,4 +235,26 @@ test('the trace says in one line what the retry did', () => {
   const retry = { route: { relay: 'c', resolver: 'd' }, ms: 30.2, won: true }
   assert.equal(retryLine([first, retry]), 'The first route (a → b) did not answer in time; the retry took 30 ms.')
   assert.equal(retryLine([retry]), '')
+})
+
+test('a traced retry reads as first route, retry, final verdict', () => {
+  const first = { relay: 'r1', resolver: 'a' }
+  assert.deepEqual(
+    retrySteps({ first, first_verdict: 'bogus', reason: 'signature did not verify', route: { relay: 'r2', resolver: 'b' }, verdict: 'secure' }, 'secure'),
+    ['First route r1 → a: bogus, signature did not verify.', 'Retry through r2 → b: secure.', 'Final verdict: secure.'],
+  )
+  assert.deepEqual(
+    retrySteps({ first, reason: 'the resolver answered SERVFAIL', error: 'no operator-disjoint upstream route' }),
+    ['First route r1 → a: the resolver answered SERVFAIL.', 'No retry answer: no operator-disjoint upstream route.'],
+  )
+})
+
+test('a traced chain lists each zone and where it ended', () => {
+  assert.deepEqual(
+    chainLines({
+      links: [{ zone: '.', key_tag: 20326, algorithm: 'RSASHA256' }],
+      end: { zone: 'plain.test.', step: 'DS', reason: 'no DS for plain.test., proven by NSEC3' },
+    }),
+    ['. validated: key 20326, RSASHA256', 'Ends at plain.test. (DS): no DS for plain.test., proven by NSEC3'],
+  )
 })

@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact'
 import { useMemo, useState } from 'preact/hooks'
-import { duration, seconds } from '../logic/changes'
+import { defaultODoHShare, duration, seconds } from '../logic/changes'
 import { newMullvad } from '../logic/diagnose'
 import type { Location, Settings, Upstream, VPN } from '../logic/types'
 import { Check, Field, ListInput, Num, SecretInput, Select } from '../ui'
@@ -183,6 +183,16 @@ export function SettingsForm(p: {
           ms
         </span>
       </label>
+      <div id="f-backup_max_rtt">
+        <label class="flex items-center justify-between gap-2">
+          <span>Backup latency limit</span>
+          <span class="flex items-center gap-1.5">
+            <Num class="w-18! font-mono" value={u.backup_max_rtt_ms} onChange={(backup_max_rtt_ms) => setU({ backup_max_rtt_ms })} />
+            ms
+          </span>
+        </label>
+        <p class="text-muted text-xs">Slower routes up to this are kept only to retry failed lookups.</p>
+      </div>
 
       {m && (
         <Group title="Mullvad account">
@@ -246,13 +256,17 @@ export function SettingsForm(p: {
                 <Check label="ODoH" value={u.protocols.includes('odoh')} onChange={(on) => protocol('odoh', on)} />
                 {u.hops === '2-hop' && <Check label="DoH" value={u.protocols.includes('doh')} onChange={(on) => protocol('doh', on)} />}
               </div>
+              <Field label="ODoH share (%)" hint="Target percentage of routes per tunnel that use ODoH. 0 turns it off. Before ODoH starts, two VPN exits in different networks must confirm the same resolver key. Direct egress never uses ODoH.">
+                <Num min={0} max={100} step={1} value={u.odoh_share ?? defaultODoHShare} onChange={(odoh_share) => setU({ odoh_share })} />
+              </Field>
               <div class="grid grid-cols-2 gap-2.5">
-                <Field label="Routes per tunnel"><Num value={u.pool_size} onChange={(pool_size) => setU({ pool_size })} /></Field>
+                <Field label="Routes per tunnel" hint="A tunnel needs two routes to serve lookups, and no operator may appear in both of them in any role.">
+                  <Num min={2} max={64} step={1} value={u.pool_size} onChange={(pool_size) => setU({ pool_size })} />
+                </Field>
                 <Field label="Retry after (ms)"><Span label="Retry after (ms)" value={u.retry_after} unit={0.001} onChange={(retry_after) => setU({ retry_after })} /></Field>
               </div>
               <Field label="Excluded operators"><ListInput value={u.exclude_operators} onChange={(exclude_operators) => setU({ exclude_operators })} /></Field>
               <div>
-                <Check label="Require DNSSEC" value={u.require_dnssec} onChange={(require_dnssec) => setU({ require_dnssec })} />
                 <Check label="Distinct jurisdictions per hop" value={u.require_distinct_jurisdictions} onChange={(v) => setU({ require_distinct_jurisdictions: v })} />
                 <Check label="Use only my stamps" value={u.exclusive} onChange={(exclusive) => setU({ exclusive })} />
               </div>

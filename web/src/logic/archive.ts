@@ -1,5 +1,6 @@
 // Types and pure helpers for the Lookup Archive API and Search page.
 import type { QueryEvent, Route } from '../api.ts'
+import { dnssecVerdicts, edeLabel, type DNSSECVerdict } from './dnssec.ts'
 
 export interface ArchiveConfig {
   enabled: boolean
@@ -64,7 +65,7 @@ export type NewBy = 'name' | 'registered_domain' | 'client' | 'client_name'
 export type SeriesBy = '' | 'node' | 'source' | 'view' | 'rcode'
 export type ClientsBy = 'client_identity' | 'client' | 'client_name'
 export type DecidedBy = 'list' | 'rule' | 'protection'
-export type SearchTab = 'lookups' | 'top-names' | 'top-domains' | 'top-clients' | 'top-blocked' | 'decided' | 'new'
+export type SearchTab = 'lookups' | 'top-names' | 'top-domains' | 'top-clients' | 'top-blocked' | 'top-bogus' | 'decided' | 'new'
 export type NewSincePreset = '1h' | '24h' | '7d' | '30d' | 'custom'
 
 export interface ArchiveFilter {
@@ -80,6 +81,8 @@ export interface ArchiveFilter {
   types?: string[]
   rcodes?: string[]
   sources?: string[]
+  verdict?: DNSSECVerdict
+  ede?: number
   rule?: string
   list?: string
   protection?: string
@@ -100,6 +103,7 @@ export interface ArchiveRow extends QueryEvent {
 export interface SearchResult {
   rows: ArchiveRow[]
   next: ArchiveCursor | null
+  dnssec_available?: boolean
 }
 
 export interface ArchiveGroup {
@@ -141,6 +145,8 @@ export interface SearchState {
   types: string[]
   rcodes: string[]
   sources: string[]
+  verdict?: DNSSECVerdict
+  ede?: number
   rule: string
   list: string
   protection: string
@@ -229,7 +235,7 @@ export function resultTone(source: string): 'ok' | 'busy' | 'bad' | 'idle' {
 
 const validRanges = new Set<RangePreset>(['1h', '24h', '7d', '30d', '90d', 'custom'])
 const validMatches = new Set<NameMatch>(['exact', 'suffix', 'wildcard', 'regex'])
-const validTabs = new Set<SearchTab>(['lookups', 'top-names', 'top-domains', 'top-clients', 'top-blocked', 'decided', 'new'])
+const validTabs = new Set<SearchTab>(['lookups', 'top-names', 'top-domains', 'top-clients', 'top-blocked', 'top-bogus', 'decided', 'new'])
 const validClientsBy = new Set<ClientsBy>(['client_identity', 'client', 'client_name'])
 const validDecided = new Set<DecidedBy>(['list', 'rule', 'protection'])
 const validNewBy = new Set<NewBy>(['name', 'registered_domain', 'client', 'client_name'])
@@ -257,6 +263,12 @@ function normalizeClientName(name: string): string {
   return name.trim().toLowerCase().replace(/\.+$/, '')
 }
 
+export function parseEDE(value: string): number | undefined {
+  const text = value.trim()
+  const code = Number(text)
+  return /^\d+$/.test(text) && code <= 65535 ? code : undefined
+}
+
 /** Parse search state from a URLSearchParams or `#/search?...` hash string. */
 export function parseSearchURL(hashOrQuery: string): SearchState {
   const qIndex = hashOrQuery.indexOf('?')
@@ -282,6 +294,9 @@ export function parseSearchURL(hashOrQuery: string): SearchState {
   const client = (p.get('client') ?? '').trim()
   const clientCIDR = (p.get('client_cidr') ?? '').trim()
 
+  const verdict = dnssecVerdicts.find((v) => v === p.get('verdict'))
+  const ede = parseEDE(p.get('ede') ?? '')
+
   return {
     range,
     from: range === 'custom' ? (p.get('from') ?? '') : '',
@@ -296,6 +311,8 @@ export function parseSearchURL(hashOrQuery: string): SearchState {
     types: splitList(p.get('types'), true),
     rcodes: splitList(p.get('rcodes'), true),
     sources: splitList(p.get('sources')),
+    ...(verdict ? { verdict } : {}),
+    ...(ede !== undefined ? { ede } : {}),
     rule: (p.get('rule') ?? '').trim(),
     list: (p.get('list') ?? '').trim(),
     protection: (p.get('protection') ?? '').trim(),
@@ -332,6 +349,8 @@ export function buildSearchHash(state: SearchState): string {
   if (state.types.length) p.set('types', state.types.join(','))
   if (state.rcodes.length) p.set('rcodes', state.rcodes.join(','))
   if (state.sources.length) p.set('sources', state.sources.join(','))
+  if (state.verdict) p.set('verdict', state.verdict)
+  if (state.ede !== undefined) p.set('ede', String(state.ede))
   if (state.rule.trim()) p.set('rule', state.rule.trim())
   if (state.list.trim()) p.set('list', state.list.trim())
   if (state.protection.trim()) p.set('protection', state.protection.trim())
@@ -445,6 +464,8 @@ export function buildArchiveFilter(
   if (state.types.length) filter.types = state.types.map((t) => t.toUpperCase())
   if (state.rcodes.length) filter.rcodes = state.rcodes.map((r) => r.toUpperCase())
   if (state.sources.length) filter.sources = [...state.sources]
+  if (state.verdict) filter.verdict = state.verdict
+  if (state.ede !== undefined) filter.ede = state.ede
   if (state.rule.trim()) filter.rule = state.rule.trim()
   if (state.list.trim()) filter.list = state.list.trim()
   if (state.protection.trim()) filter.protection = state.protection.trim()
@@ -550,6 +571,8 @@ export function activeFilterChips(
   for (const source of state.sources) {
     chips.push({ id: `source:${source}`, label: `Result: ${resultLabel(source)}`, remove: (s) => ({ ...s, sources: s.sources.filter((x) => x !== source) }) })
   }
+  if (state.verdict) chips.push({ id: 'verdict', label: `DNSSEC: ${state.verdict}`, remove: (s) => ({ ...s, verdict: undefined }) })
+  if (state.ede !== undefined) chips.push({ id: 'ede', label: `Extended error ${edeLabel(state.ede)}`, remove: (s) => ({ ...s, ede: undefined }) })
   if (state.rule.trim()) {
     chips.push({ id: 'rule', label: `Rule: ${state.rule}`, remove: (s) => ({ ...s, rule: '' }) })
   }
@@ -574,7 +597,7 @@ export function hasAdvancedFilters(state: SearchState): boolean {
     state.nodes.length ||
       state.types.length ||
       state.rcodes.length ||
-      state.sources.length ||
+      state.sources.length || state.verdict || state.ede !== undefined ||
       state.rule.trim() ||
       state.list.trim() ||
       state.protection.trim() ||

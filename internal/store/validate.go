@@ -22,6 +22,7 @@ import (
 	"blind-compass/internal/model"
 	"blind-compass/internal/telemetry"
 	"blind-compass/internal/tlsmanager"
+	"blind-compass/internal/upstream"
 	"github.com/miekg/dns"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/net/http/httpguts"
@@ -163,6 +164,7 @@ func validate(c *model.Config, zonesDir string, v *validation) {
 	v.duration("blocking.refresh_interval", c.Blocking.RefreshInterval, maxRefreshInterval)
 	validateVPN(c.VPN, v)
 	validateUpstream(c.Upstream, v)
+	validateDNSSEC(c.DNSSEC, v)
 
 	v.require(c.Cache.MaxEntries > 0 && c.Cache.MaxEntries <= maxCacheEntries, "cache.max_entries", "must be between 1 and 250000")
 	v.duration("cache.stale_max_age", c.Cache.StaleMaxAge, maxStaleAge)
@@ -540,21 +542,39 @@ func validateUpstream(c model.UpstreamConfig, v *validation) {
 	}
 	v.require(!slices.Contains(c.Protocols, "odoh") || slices.Contains(c.Protocols, "dnscrypt"),
 		"upstream.protocols", "odoh requires dnscrypt to resolve relay and resolver hostnames through the tunnel")
-	v.require(c.PoolSize > 0 && c.PoolSize <= maxUpstreamPoolSize, "upstream.pool_size", "must be between 1 and 64")
-	v.require(c.PoolSize != 1 || !slices.Contains(c.Protocols, "odoh"), "upstream.pool_size", "must be at least 2 with odoh, which keeps a dnscrypt route for lookups")
+	v.require(c.PoolSize >= 2 && c.PoolSize <= maxUpstreamPoolSize, "upstream.pool_size", "must be between 2 and 64 to allow two operator-disjoint routes")
+	share := c.ODoHSharePercent()
+	v.require(share >= 0 && share <= 100, "upstream.odoh_share", "must be between 0 and 100")
 	v.require(c.MaxRTTMillis > 0 && c.MaxRTTMillis <= maxUpstreamRTTMillis, "upstream.max_rtt_ms", "must be between 1 and 30000")
+	v.require(c.BackupMaxRTTMillis >= c.MaxRTTMillis && c.BackupMaxRTTMillis <= maxUpstreamRTTMillis,
+		"upstream.backup_max_rtt_ms", "must be between max_rtt_ms and 30000")
 	v.require(c.RetryAfter > 0 && c.RetryAfter.D() <= maxUpstreamRetry, "upstream.retry_after", "must be positive and at most 1h")
 	for _, group := range []struct {
 		path   string
 		stamps []model.HopStamp
-	}{{"upstream.relays", c.Relays}, {"upstream.resolvers", c.Resolvers}} {
+		relay  bool
+	}{{"upstream.relays", c.Relays, true}, {"upstream.resolvers", c.Resolvers, false}} {
 		names := make(map[string]bool)
 		for i, h := range group.stamps {
 			path := indexed(group.path, i)
 			v.name(path+".name", h.Name, names)
-			v.require(strings.TrimSpace(h.Stamp) != "", path+".stamp", "is required")
-			v.require(strings.TrimSpace(h.Operator) != "", path+".operator", "is required")
-			v.require(h.ASN >= 0, path+".asn", "must be non-negative")
+			if _, err := upstream.ParseHopStamp(h.Stamp, group.relay); err != nil {
+				v.require(false, path+".stamp", err.Error())
+			}
+			v.require(upstream.KnownOperator(h.Operator), path+".operator", "must identify a known operator")
+		}
+	}
+}
+
+func validateDNSSEC(c model.DNSSECConfig, v *validation) {
+	for i, name := range c.NegativeTrustAnchors {
+		path := indexed("dnssec.negative_trust_anchors", i)
+		v.require(validDNSName(name), path, "must be a DNS name")
+		v.require(name != ".", path, "cannot be the DNS root; use dnssec.validate: false to turn off validation")
+	}
+	for i, anchor := range c.TrustAnchors {
+		if _, err := model.ParseTrustAnchor(anchor); err != nil {
+			v.require(false, indexed("dnssec.trust_anchors", i), err.Error())
 		}
 	}
 }

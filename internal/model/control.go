@@ -55,6 +55,7 @@ type Controller interface {
 	// Trace resolves a name upstream and reports the way it went. A failed
 	// lookup is a result, not an error. Errors: ErrBusy, ErrLocalName, bad input.
 	Trace(ctx context.Context, r TraceRequest) (TraceResult, error)
+	TestDNSSEC(ctx context.Context) (DNSSECTestResult, error)
 	RouteHistory() []RouteHistory
 }
 
@@ -128,6 +129,8 @@ type CacheStats struct {
 }
 
 type SimulateRequest struct {
+	DO       bool   `json:"do,omitempty"`
+	CD       bool   `json:"cd,omitempty"`
 	Name     string `json:"name"`
 	Type     string `json:"type"`     // default "A"
 	Client   string `json:"client"`   // source IP to simulate

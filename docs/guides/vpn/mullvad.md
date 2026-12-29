@@ -26,9 +26,9 @@ Blind Compass includes a built-in Mullvad server catalog so you can rotate acros
 
 *(In YAML, these fields live under `vpn.mullvad`.)*
 
-## How the three-operator rule treats Mullvad
+## How operator and network separation treats Mullvad
 
-Blind Compass automatically sets the operator for Mullvad **Servers** so it will **never** pair a Mullvad VPN **Exit** with a Mullvad **Relay** or **Resolver**.
+Blind Compass automatically sets the operator for Mullvad **Servers** so it will **never** pair a Mullvad VPN **Exit** with a Mullvad **Relay** or **Resolver**, and also enforces distinct routed ASNs (from its embedded `iptoasn.com` table) and `/24` (IPv6 `/48`) subnets across hops.
 
 ## Catalog updates
 

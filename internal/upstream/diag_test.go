@@ -3,6 +3,7 @@ package upstream
 import (
 	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,15 +14,25 @@ import (
 )
 
 func TestRouteLatencyBudget(t *testing.T) {
-	for _, tc := range []struct{ config, want int }{{0, 90}, {75, 75}, {120, 120}} {
-		set, err := parseSettings(model.UpstreamConfig{MaxRTTMillis: tc.config})
+	for _, tc := range []struct{ max, backup, wantMax, wantBackup int }{
+		{0, 0, 90, 600}, {75, 0, 75, 600}, {120, 300, 120, 300}, {90, 90, 90, 90},
+		{900, 0, 900, 900}, // a limit stored above the default still loads
+	} {
+		set, err := parseSettings(model.UpstreamConfig{MaxRTTMillis: tc.max, BackupMaxRTTMillis: tc.backup})
 		if err != nil {
 			t.Fatal(err)
 		}
-		limit := time.Duration(tc.want) * time.Millisecond
-		if set.maxRTT != limit || !set.qualifies(&route{rtt: limit}) || set.qualifies(&route{rtt: limit + time.Microsecond}) {
-			t.Errorf("configured %d ms, got %s, want inclusive limit %s", tc.config, set.maxRTT, limit)
+		primary := time.Duration(tc.wantMax) * time.Millisecond
+		limit := time.Duration(tc.wantBackup) * time.Millisecond
+		if set.isBackup(&route{rtt: primary}) || !set.isBackup(&route{rtt: primary + time.Microsecond}) {
+			t.Errorf("max %d ms: want an inclusive primary limit %s", tc.max, primary)
 		}
+		if !set.qualifies(&route{rtt: limit, dnssec: true}) || set.qualifies(&route{rtt: limit + time.Microsecond, dnssec: true}) {
+			t.Errorf("backup %d ms: want an inclusive limit %s", tc.backup, limit)
+		}
+	}
+	if _, err := parseSettings(model.UpstreamConfig{MaxRTTMillis: 100, BackupMaxRTTMillis: 99}); err == nil {
+		t.Error("accepted a backup limit below the latency limit")
 	}
 }
 
@@ -29,13 +40,13 @@ func TestSlowRouteEvent(t *testing.T) {
 	var event model.Event
 	tun := &tunnel{info: model.TunnelInfo{ID: "test"}, bad: map[string]quarantine{}, relayRTT: map[string]time.Duration{}}
 	e := &Engine{opts: Options{Event: func(v model.Event) { event = v }}, tunnels: map[string]*tunnel{"test": tun}}
-	e.set.maxRTT = 90 * time.Millisecond
-	r := &route{relay: &server{name: "relay"}, resolver: &server{name: "resolver"}, rtt: 152*time.Millisecond + 500*time.Microsecond}
+	e.set.maxRTT, e.set.backupRTT = 90*time.Millisecond, 90*time.Millisecond
+	r := &route{relay: &server{name: "relay"}, resolver: &server{name: "resolver"}, rtt: 152*time.Millisecond + 500*time.Microsecond, dnssec: true}
 	e.verdictLocked(tun, r, nil, true)
 	if event.Code != "slow" || event.Subject != "relay → resolver" || event.Message != "relay → resolver took 153 ms (median), over the 90 ms limit." {
 		t.Fatalf("missing measured route latency: %+v", event)
 	}
-	e.set.requireDNSSEC = true
+	r.dnssec = false
 	e.verdictLocked(tun, r, nil, true)
 	if report := e.reportRoutesLocked(tun); report.BestMillis != 0 || report.NoDNSSEC != 1 || report.TooSlow != 0 {
 		t.Fatalf("a higher latency limit would not fix a DNSSEC failure: %+v", report)
@@ -58,6 +69,7 @@ func TestRouteReport(t *testing.T) {
 			res.SetFaults(tc.faults)
 			c := config([]mockRelay{relay}, []mockResolver{res})
 			c.MaxRTTMillis, c.RetryAfter, c.ExcludeOperators = 80, model.Duration(350*time.Millisecond), tc.exclude
+			c.BackupMaxRTTMillis = 80
 			d := newDialer("t1", "mullvad")
 			e := newEngine(t, d, Options{}, c)
 			if _, ok := e.RouteReport("t1"); ok {
@@ -71,6 +83,7 @@ func TestRouteReport(t *testing.T) {
 				t.Fatalf("unexpected measured median: %+v", got)
 			}
 			got.BestMillis, tc.want.LimitMillis = 0, 80
+			tc.want.Fault = model.FaultInsufficientDisjointRoutes
 			if !ok || got != tc.want {
 				t.Fatalf("report = %+v, want %+v", got, tc.want)
 			}
@@ -81,16 +94,28 @@ func TestRouteReport(t *testing.T) {
 func TestRouteHistorySurvivesQuarantineAndReprobe(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
 	d := newDialer("t1", "mullvad")
-	c := config([]mockRelay{relay}, []mockResolver{res})
-	c.PoolSize = 1
+	c := pairedFixture(config([]mockRelay{relay}, []mockResolver{res}))
+	// Every pairing is kept, so the quarantined one is certain to be tried again.
+	c.PoolSize = 4
 	e := newEngine(t, d, Options{}, c)
 	verify(t, e, d)
+	eventually(t, "a full pool", func() bool { return idle(e) && len(liveRoutes(e, "t1")) == 4 })
 
 	q := query("history.example", dns.TypeA)
-	resolve(t, e, q)
+	_, used := resolve(t, e, q)
 	e.mu.Lock()
-	tun, old := e.tunnels["t1"], e.tunnels["t1"].routes[0]
+	tun := e.tunnels["t1"]
+	var old *route
+	for _, r := range tun.routes {
+		if r.relayName() == used.Relay && r.resolver.name == used.Resolver {
+			old = r
+			break
+		}
+	}
 	e.mu.Unlock()
+	if old == nil {
+		t.Fatal("could not find the route carrying the lookup")
+	}
 	for range maxConsecutiveFailures {
 		e.record(tun, old, 0, errors.New("failed lookup"))
 	}
@@ -100,13 +125,22 @@ func TestRouteHistorySurvivesQuarantineAndReprobe(t *testing.T) {
 	if err := e.Rebenchmark(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := liveRoutes(e, "t1"); len(got) != 1 || got[0] == old {
+	if got := liveRoutes(e, "t1"); len(got) != 4 || slices.Contains(got, old) {
 		t.Fatal("route was not re-admitted with a new instance")
 	}
 	if err := e.Rebenchmark(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	resolve(t, e, q)
+	var replacement *route
+	for _, r := range liveRoutes(e, "t1") {
+		if r.key() == old.key() {
+			replacement = r
+		}
+	}
+	if replacement == nil {
+		t.Fatal("missing refreshed route")
+	}
+	e.record(tun, replacement, time.Millisecond, nil)
 	got := e.RouteHistory()
 	if len(got) != 1 {
 		t.Fatalf("history = %+v", got)
@@ -137,9 +171,6 @@ func TestTraceReportsBothHedgedAttempts(t *testing.T) {
 	d := newDialer("t1", "mullvad")
 	c := config([]mockRelay{relayA, relayB}, []mockResolver{resA, resB})
 	c.PoolSize, c.RetryAfter = 2, model.Duration(100*time.Millisecond)
-	// Only two disjoint pairs are allowed.
-	c.Relays[0].Operator, c.Resolvers[1].Operator = "alpha", "alpha"
-	c.Relays[1].Operator, c.Resolvers[0].Operator = "gamma", "gamma"
 	e := newEngine(t, d, Options{}, c)
 	verify(t, e, d)
 	resA.SetFaults(upstreamtest.Faults{DropEvery: 1})
@@ -187,7 +218,7 @@ func TestTraceUnavailableEgressIsAResult(t *testing.T) {
 
 func TestStatusExplainsTunnelWithoutRoutes(t *testing.T) {
 	relay, res := startRelay(t, "alpha"), startResolver(t, "beta", 2, nil)
-	c := config([]mockRelay{relay}, []mockResolver{res})
+	c := pairedFixture(config([]mockRelay{relay}, []mockResolver{res}))
 	d := newDialer("t1", "mullvad")
 	e := newEngine(t, d, Options{}, c)
 	if err := e.VerifyTunnel(t.Context(), d); err != nil {
@@ -196,7 +227,7 @@ func TestStatusExplainsTunnelWithoutRoutes(t *testing.T) {
 	if s := e.Status().Stranded; len(s) != 0 {
 		t.Fatalf("usable tunnel reported as stranded: %+v", s)
 	}
-	c.ExcludeOperators = []string{"beta"}
+	c.ExcludeOperators = []string{"beta", "beta-backup"}
 	if err := e.Configure(c); err != nil {
 		t.Fatal(err)
 	}

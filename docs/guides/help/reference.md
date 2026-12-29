@@ -6,7 +6,7 @@ Quick lookup for flags, commands, environment variables, ports, files, and confi
 
 | Component | Status |
 | --- | --- |
-| `blind-compassd`, `blind-compassctl`, embedded web UI, `--home-lan` direct LAN HTTPS `:8053`, 5-step setup wizard, Protection Profiles, `Maximum privacy`, portable `.bcbak` Backups, 7 health checks, sanitized Support Reports, Pair, Archive, Assistant, OIDC/SCIM, REST API | Implemented in alpha source (automated tests) |
+| `blind-compassd`, `blind-compassctl`, embedded web UI, `--home-lan` direct LAN HTTPS `:8053`, 5-step setup wizard, local DNSSEC validation, Protection Profiles, `Maximum privacy`, portable `.bcbak` Backups, 8 health checks, sanitized Support Reports, Pair, Archive, Assistant, OIDC/SCIM, REST API | Implemented in alpha source (automated tests) |
 | `compose.yaml`, `./install.sh`, `./scripts/preflight.sh`, `.env.example`, `LICENSE` draft, `THIRD_PARTY_NOTICES.md` | Present in this repository |
 | `ghcr.io/ikelos-group/blind-compass` images, signed artifacts, checksums, SBOM, live Mullvad/WireGuard/ARM64/clean-machine restore/timed-15m tests | Unpublished / pending |
 
@@ -93,11 +93,22 @@ Subcommands:
 | `blocking` | `mode`: `zero-ip` *(default)*, `nxdomain`, `refused`; `ttl`: `60`; `refresh_interval` |
 | `protections` | `enabled` list of Protection IDs |
 | `vpn` | `mode`: `rotate` *(default)* or `scatter`; `min_interval`: `15m`; `max_interval`: `45m`; `drain_grace`: `5s`; `mullvad.port`: `51820`; profile `mtu`: `1420` |
-| `upstream` | `hops`: `3-hop` *(default)* or `2-hop`; `protocols`: `dnscrypt` (`odoh` opt-in, `doh` 2-hop only); `pool_size`: `6`; `max_rtt_ms`: `90`; `retry_after`: `1200ms` |
+| `upstream` | `hops`: `3-hop` *(default)* or `2-hop`; `protocols`: `dnscrypt` (`odoh` supported with `dnscrypt`, `doh` 2-hop only); `odoh_share`: `50` (`0` disables ODoH); `pool_size`: `6` *(minimum `2`, maximum `64`)*; `max_rtt_ms`: `90`; `backup_max_rtt_ms`: `600` *(or `max_rtt_ms` if higher)*; `retry_after`: `1200ms`. *(Retired and ignored: `require_dnssec`, `relays[].asn`, `resolvers[].asn`.)* |
 | `cache` | `max_entries`: `100000`; `stale_max_age`: `24h`; `stale_ttl`: `30`; `max_ttl`: `86400` |
+| `dnssec` | `validate`: `true` *(default when omitted)*; `trust_anchors`: compiled-in IANA root `DS` records (key tags `20326`, `38696`); `negative_trust_anchors`: empty. *(Admin scope required to change.)* |
 | `telemetry` | `disable_history`: `false`; `ring_size`: `2000`; `persist_queries`: `false`; `persist_path`: `queries.jsonl`; `retention_days`: `7` *(when persisting)* |
-| `archive` | Disabled by default (`enabled: false`) |
+| `archive` | Disabled by default (`enabled: false`); adds `verdict`, `do`, `cd`, `ad`, and `ede` columns automatically |
 | `assistant` | Disabled by default (`enabled: false`) |
 | `tls` | `mode`: `""`, `pem`, `tailscale`, or `acme` (`cloudflare`, `route53`, `rfc2136`) |
 | `ha` | `mode`: `standalone` *(default)*, `primary`, or `secondary` |
 | `auth` | `local_disabled`, `users[]` (Argon2id/bcrypt), `realms[]` (OIDC + SCIM v2) |
+
+## DNSSEC and backup-route Prometheus metrics (`GET /metrics`)
+
+| Metric | Type | Labels / Meaning |
+| --- | --- | --- |
+| `blind_compass_dnssec_verdicts_total` | Counter | `status` (`secure`, `insecure`, `bogus`) — upstream answers validated |
+| `blind_compass_dnssec_fetches_total` | Counter | `DS` and `DNSKEY` lookups made to validate answers |
+| `blind_compass_dnssec_disjoint_retries_total` | Counter | Bogus or failed answers retried on an operator-disjoint route |
+| `blind_compass_dnssec_routes_reported_total` | Counter | Routes reported for data that failed validation |
+| `blind_compass_backup_route_answers_total` | Counter | `reason` (`retry`, `last_resort`) — lookups answered by a backup route |

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ import (
 )
 
 // startHTTPS serves h with a certificate for host and returns its address.
-func startHTTPS(t *testing.T, ca *upstreamtest.CA, host string, h http.Handler) string {
+func startHTTPS(t *testing.T, ca *upstreamtest.CA, host string, h http.Handler, setup ...func(*http.Server)) string {
 	t.Helper()
 	cfg, err := ca.ServerConfig(host)
 	if err != nil {
@@ -31,6 +32,9 @@ func startHTTPS(t *testing.T, ca *upstreamtest.CA, host string, h http.Handler) 
 		t.Fatal(err)
 	}
 	srv := &http.Server{Handler: h, TLSConfig: cfg, ErrorLog: log.New(io.Discard, "", 0)}
+	for _, f := range setup {
+		f(srv)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -49,12 +53,24 @@ type odohWorld struct {
 	cfg        model.UpstreamConfig
 }
 
-func newODoHWorld(t *testing.T) odohWorld {
+func newODoHWorld(t *testing.T, rewrite ...func(*dns.Msg)) odohWorld {
+	t.Helper()
+	return newODoHWorldWithRelay(t, nil, rewrite...)
+}
+
+func newODoHWorldWithRelay(t *testing.T, configureRelay func(*http.Server), rewrite ...func(*dns.Msg)) odohWorld {
+	t.Helper()
+	return newODoHWorldServing(t, nil, configureRelay, rewrite...)
+}
+
+// newODoHWorldServing also chooses what the ODoH target answers.
+func newODoHWorldServing(t *testing.T, answers upstreamtest.Handler, configureRelay func(*http.Server), rewrite ...func(*dns.Msg)) odohWorld {
+	t.Helper()
 	ca, err := upstreamtest.NewCA()
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := upstreamtest.NewODoHTarget(nil)
+	target, err := upstreamtest.NewODoHTarget(answers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,15 +83,27 @@ func newODoHWorld(t *testing.T) odohWorld {
 		},
 	}}
 	relay := &upstreamtest.ODoHRelay{Client: relayClient}
-	relayAddr := startHTTPS(t, ca, "relay.test", relay)
+	relayAddr := startHTTPS(t, ca, "relay.test", relay, func(s *http.Server) {
+		if configureRelay != nil {
+			configureRelay(s)
+		}
+	})
 	_, relayPort, _ := net.SplitHostPort(relayAddr)
 	_, targetPort, _ := net.SplitHostPort(targetAddr)
 
 	// relay.test exists only in the mock DNSCrypt resolver.
 	res := startResolver(t, "beta", 2, func(n string, q *dns.Msg) *dns.Msg {
 		r := upstreamtest.StaticHandler(n, q)
-		if n := q.Question[0].Name; n == "relay.test." || n == "target.test." {
-			r.Answer[0].(*dns.A).A = net.IPv4(127, 0, 0, 1)
+		if q.Question[0].Qtype == dns.TypeA {
+			switch q.Question[0].Name {
+			case "relay.test.":
+				r.Answer[0].(*dns.A).A = fixtureODoHRelay.AsSlice()
+			case "target.test.":
+				r.Answer[0].(*dns.A).A = fixtureODoHTarget.AsSlice()
+			}
+		}
+		for _, f := range rewrite {
+			f(r)
 		}
 		return r
 	})
@@ -86,6 +114,8 @@ func newODoHWorld(t *testing.T) odohWorld {
 		Stamp: upstreamtest.ODoHRelayStamp("", "relay.test:"+relayPort, "/proxy")})
 	c.Resolvers = append(c.Resolvers, model.HopStamp{Name: "odoh-target", Operator: "delta",
 		Stamp: upstreamtest.ODoHTargetStamp("target.test:"+targetPort, "/dns-query")})
+	c.Relays = append(c.Relays, upstreamtest.AlternateOperator(dcRelay.hop))
+	c.Resolvers = append(c.Resolvers, upstreamtest.AlternateOperator(res.hop))
 	return odohWorld{ca, target, targetAddr, relay, c}
 }
 
@@ -129,116 +159,98 @@ func idle(e *Engine) bool {
 	return true
 }
 
-func TestODoHKeyNeverUsedOnFetchingTunnel(t *testing.T) {
+func TestODoHKeyUsedOnBothConfirmingExits(t *testing.T) {
 	w := newODoHWorld(t)
-	a, b := newDialer("a", "mullvad"), newDialer("b", "mullvad")
-	e := newEngine(t, a, Options{RootCAs: w.ca.Pool()}, w.cfg)
+	a, b := odohExitDialer("a", 1), odohExitDialer("b", 2)
+	o := Options{RootCAs: w.ca.Pool()}
+	advance := odohTestClock(&o)
+	e := newEngine(t, a, o, w.cfg)
 	verify(t, e, a)
-	eventually(t, "the fetch", func() bool { return w.target.Fetches.Load() == 1 && idle(e) })
-	if activeODoH(e, "a") {
-		t.Fatal("ODoH route on the tunnel that fetched the key")
-	}
-	if s := odohStatus(e, "a"); !strings.Contains(s, "next rotation") {
-		t.Fatalf("status %q", s)
-	}
-	if w.relay.Queries.Load() != 0 {
-		t.Fatal("queried with the tunnel's own key")
-	}
-
-	// Scatter: a second tunnel uses a's key at once, fetches its own, and that
-	// one serves a.
+	eventually(t, "first fetch", func() bool { return w.target.Fetches.Load() == 1 && idle(e) })
 	verify(t, e, b)
-	eventually(t, "ODoH on both", func() bool { return activeODoH(e, "a") && activeODoH(e, "b") })
-	if w.target.Fetches.Load() != 2 {
-		t.Fatalf("%d fetches", w.target.Fetches.Load())
+	eventually(t, "second tunnel's DNSCrypt fill", func() bool { return idle(e) })
+	if w.target.Fetches.Load() != 1 || activeODoH(e, "a") || activeODoH(e, "b") || w.relay.Queries.Load() != 0 {
+		t.Fatal("used or confirmed the key before its scheduled time")
 	}
-	host := func() string { _, r, _ := odohRoute(e, "a"); return r.resolver.stamp.Host }()
-	e.mu.Lock()
-	for _, k := range e.keys[host] {
-		for _, id := range []string{"a", "b"} {
-			if got := e.usableKeyLocked(host, id); got == nil || (got == k.config && k.fetchedBy == id) {
-				t.Errorf("tunnel %s was given its own key", id)
-			}
+	advance(2 * time.Minute)
+	eventually(t, "both exits can use the confirmed key", func() bool {
+		return w.target.Fetches.Load() == 2 && activeODoH(e, "a") && activeODoH(e, "b")
+	})
+	for _, d := range []*loopDialer{a, b} {
+		tun, r, set := odohRoute(e, d.info.ID)
+		if _, err := e.send(t.Context(), tun, set, d, r, query("agreed.test", dns.TypeA)); err != nil {
+			t.Fatalf("exit %s could not send on the confirmed key: %v", d.info.Name, err)
 		}
-	}
-	// Send time: with only a's own key left, its admitted route must not send.
-	e.keys[host] = slices.DeleteFunc(e.keys[host], func(k *odohKey) bool { return k.fetchedBy != "a" })
-	e.mu.Unlock()
-	tun, r, set := odohRoute(e, "a")
-	out, err := prepare(query("oblivious.test", dns.TypeA))
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := w.relay.Queries.Load()
-	if _, err := e.send(t.Context(), tun, set, a, r, out); !errors.Is(err, errNoODoHKey) || w.relay.Queries.Load() != before {
-		t.Fatalf("err = %v", err)
 	}
 }
 
 func TestODoHAfterRotationAndOn401(t *testing.T) {
 	w := newODoHWorld(t)
-	a, b := newDialer("a", "mullvad"), newDialer("b", "mullvad")
-	e := newEngine(t, a, Options{RootCAs: w.ca.Pool()}, w.cfg)
+	a, b, c := odohExitDialer("a", 1), odohExitDialer("b", 2), odohExitDialer("c", 3)
+	o := Options{RootCAs: w.ca.Pool()}
+	advance := odohTestClock(&o)
+	e := newEngine(t, a, o, w.cfg)
 	verify(t, e, a)
-	eventually(t, "the fetch", func() bool { return w.target.Fetches.Load() == 1 && idle(e) })
+	eventually(t, "the first fetch", func() bool { return w.target.Fetches.Load() == 1 && idle(e) })
 	e.ForgetTunnel("a")
-	verify(t, e, b) // rotation: the cache outlives the tunnel
-	eventually(t, "ODoH after rotation", func() bool { return activeODoH(e, "b") && idle(e) })
+	verify(t, e, b)
+	advance(2 * time.Minute)
+	eventually(t, "ODoH after distinct exit confirms", func() bool { return activeODoH(e, "b") && idle(e) })
 
 	if err := w.target.Rotate(); err != nil {
 		t.Fatal(err)
 	}
 	tun, r, set := odohRoute(e, "b")
-	out, err := prepare(query("oblivious.test", dns.TypeA))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fetches := w.target.Fetches.Load()
 	var status httpStatus
-	if _, err := e.send(t.Context(), tun, set, b, r, out); !errors.As(err, &status) || status != http.StatusUnauthorized {
+	if _, err := e.send(t.Context(), tun, set, b, r, query("rotated.test", dns.TypeA)); !errors.As(err, &status) || status != http.StatusUnauthorized {
 		t.Fatalf("err = %v", err)
 	}
-	eventually(t, "the refetch", func() bool { return w.target.Fetches.Load() == fetches+1 && idle(e) })
+	if !activeODoH(e, "b") {
+		t.Fatal("a relay's 401 revoked the key before the target could confirm a change")
+	}
+	advance(time.Minute)
+	eventually(t, "independent fetch confirms rotation", func() bool { return w.target.Fetches.Load() == 3 && idle(e) })
 	if activeODoH(e, "b") {
-		t.Fatal("b uses the key it just refetched, or the rejected one")
+		t.Fatal("the old key survived independent confirmation of rotation")
 	}
-	if s := odohStatus(e, "b"); !strings.Contains(s, "next rotation") {
-		t.Fatalf("status %q", s)
-	}
-	c := newDialer("c", "mullvad")
 	verify(t, e, c)
-	eventually(t, "the new key on another tunnel", func() bool { return activeODoH(e, "c") })
+	eventually(t, "the third tunnel's DNSCrypt fill", func() bool { return idle(e) })
+	if activeODoH(e, "b") || activeODoH(e, "c") || w.target.Fetches.Load() != 3 {
+		t.Fatal("the replacement was confirmed before its scheduled fetch")
+	}
+	advance(2 * time.Minute)
+	eventually(t, "the replacement has two agreeing exits", func() bool {
+		return w.target.Fetches.Load() == 4 && activeODoH(e, "b") && activeODoH(e, "c")
+	})
 }
 
 func TestODoHKeyRefresh(t *testing.T) {
-	e, err := New(Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	tun := func(id string) *tunnel {
-		return &tunnel{info: model.TunnelInfo{ID: id}, keyTried: map[string]keyAttempt{}}
-	}
-	key := func() *odohConfig { return &odohConfig{} }
-	v1, v2 := key(), key()
+	o := Options{}
+	advance := odohTestClock(&o)
+	e := newEngine(t, nil, o, model.UpstreamConfig{})
+	a, b := odohExitDialer("a", 1), odohExitDialer("b", 2)
+	v1 := &odohConfig{}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.storeKeyLocked("h", "a", v1)
-	if !e.shouldFetchLocked(tun("b"), "h") || e.shouldFetchLocked(tun("a"), "h") {
-		t.Fatal("a second tunnel, and only it, should fetch")
+	k := &odohTrust{}
+	e.keys[odohAuthority("h")] = k
+	first := o.ODoHNow()
+	k.trusted = [2]odohVote{{exitIdentity(a.info), v1, first}, {exitIdentity(b.info), v1, first.Add(2 * time.Minute)}}
+	advance(odohRefreshAfter - time.Second)
+	if e.shouldFetchLocked(&tunnel{info: a.info}, "h") {
+		t.Fatal("key refresh started too early")
 	}
-	e.keys["h"][0].fetched = time.Now().Add(-13 * time.Hour)
-	if !e.shouldFetchLocked(tun("x"), "h") {
-		t.Fatal("no refresh after 12 hours")
+	advance(time.Second)
+	if !e.shouldFetchLocked(&tunnel{info: a.info}, "h") || e.usableKeyLocked("h", a.info) != v1 {
+		t.Fatal("expected to refresh a still usable key")
 	}
-	// The refresh on x is not used on x; x keeps the previous key.
-	e.storeKeyLocked("h", "x", v2)
-	if e.usableKeyLocked("h", "x") != v1 || e.usableKeyLocked("h", "a") != v2 {
-		t.Fatal("wrong key after refresh")
+	e.observeKeyLocked(k, odohVote{exitIdentity(a.info), v1, o.ODoHNow()})
+	if e.shouldFetchLocked(&tunnel{info: b.info}, "h") || e.usableKeyLocked("h", b.info) != v1 {
+		t.Fatal("refresh should wait for jitter while the confirmed key stays usable")
 	}
-	e.keys["h"][1].fetched = time.Now().Add(-25 * time.Hour)
-	if e.usableKeyLocked("h", "x") != nil {
-		t.Fatal("expired key used")
+	advance(odohMaxAge - odohRefreshAfter)
+	if e.usableKeyLocked("h", b.info) != nil {
+		t.Fatal("key outlived its oldest confirming fetch")
 	}
 }
 
@@ -257,7 +269,7 @@ func TestODoH(t *testing.T) {
 
 	t.Run("admitted and used", func(t *testing.T) {
 		d := newDialer("t1", "mullvad")
-		e := newEngine(t, d, Options{ODoHConfigs: configs, RootCAs: ca.Pool()}, c)
+		e := newTrustedEngine(t, d, Options{ODoHConfigs: configs, RootCAs: ca.Pool()}, c)
 		verify(t, e, d)
 		eventually(t, "an ODoH route", func() bool { return activeODoH(e, "t1") })
 		tun, odoh, set := odohRoute(e, "t1")
@@ -282,7 +294,7 @@ func TestODoH(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := newDialer("t1", "mullvad")
-		e := newEngine(t, d, Options{ODoHConfigs: configs, RootCAs: other.Pool()}, c)
+		e := newTrustedEngine(t, d, Options{ODoHConfigs: configs, RootCAs: other.Pool()}, c)
 		verify(t, e, d)
 		eventually(t, "the fill", func() bool { return idle(e) })
 		if activeODoH(e, "t1") {
@@ -300,7 +312,7 @@ func TestODoH(t *testing.T) {
 		e := newEngine(t, d, Options{RootCAs: ca.Pool()}, off)
 		verify(t, e, d)
 		eventually(t, "the fill", func() bool { return idle(e) })
-		if got := routesIn(e, routeActive); len(got) != 1 || got[0].Protocol != protoDNSCrypt || odohStatus(e, "t1") != "" {
+		if got := routesIn(e, routeActive); len(got) < 2 || slices.ContainsFunc(got, func(r model.RouteStatus) bool { return r.Protocol != protoDNSCrypt }) || odohStatus(e, "t1") != "" {
 			t.Fatalf("%+v %q", got, odohStatus(e, "t1"))
 		}
 		untouched(t, d)
@@ -310,7 +322,7 @@ func TestODoH(t *testing.T) {
 		only := c
 		only.Protocols = []string{"odoh"}
 		d := newDialer("t1", "mullvad")
-		e := newEngine(t, d, Options{ODoHConfigs: configs, RootCAs: ca.Pool()}, only)
+		e := newTrustedEngine(t, d, Options{ODoHConfigs: configs, RootCAs: ca.Pool()}, only)
 		if err := e.VerifyTunnel(t.Context(), d); !errors.Is(err, model.ErrNoRoute) {
 			t.Fatalf("err = %v", err)
 		}
@@ -350,13 +362,84 @@ func TestTwoHop(t *testing.T) {
 		t.Run(proto, func(t *testing.T) {
 			c := config(nil, nil)
 			c.Hops, c.Protocols = model.TwoHop, []string{proto}
-			c.Resolvers = []model.HopStamp{hop}
+			c.Resolvers = []model.HopStamp{hop, upstreamtest.AlternateOperator(hop)}
 			d := newDialer("t1", "mullvad")
 			e := newEngine(t, d, Options{RootCAs: ca.Pool()}, c)
 			verify(t, e, d)
 			_, ri := resolve(t, e, query("a.test", dns.TypeA))
 			if ri.Relay != "" || ri.Protocol != proto {
 				t.Fatalf("%+v", ri)
+			}
+		})
+	}
+}
+
+func TestODoHNetworkAdmission(t *testing.T) {
+	extra := netip.MustParseAddr("2001:db8::2")
+	for _, tc := range []struct {
+		name, literal string
+		extraAddress  bool
+		noTarget      bool
+	}{
+		{name: "resolved relay", literal: "target"},
+		{name: "resolved target", literal: "relay"},
+		{name: "second target address", literal: "relay", extraAddress: true},
+		{name: "unresolved target", literal: "relay", noTarget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newODoHWorld(t, func(resp *dns.Msg) {
+				q := resp.Question[0]
+				if q.Name == "target.test." {
+					if tc.noTarget {
+						resp.Answer = nil
+					}
+					if tc.extraAddress && q.Qtype == dns.TypeAAAA {
+						resp.Answer = []dns.RR{&dns.AAAA{
+							Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 300},
+							AAAA: extra.AsSlice(),
+						}}
+					}
+				}
+			})
+			if tc.literal == "target" {
+				w.cfg.Resolvers[1].Stamp = upstreamtest.ODoHTargetStamp(w.targetAddr, "/dns-query")
+			} else {
+				stamp, err := ParseStamp(w.cfg.Relays[1].Stamp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, port := hostPort(stamp.Host)
+				w.cfg.Relays[1].Stamp = upstreamtest.ODoHRelayStamp(
+					netip.AddrPortFrom(fixtureODoHRelay, port).String(), stamp.Host, stamp.Path)
+			}
+			d := newDialer("t1", "mullvad")
+			e := newTrustedEngine(t, d, Options{
+				ODoHConfigs: func(context.Context, string) ([]byte, error) { return w.target.Configs(), nil },
+				RootCAs:     w.ca.Pool(),
+				LookupASN: func(addr netip.Addr) (uint32, bool) {
+					if addr == extra {
+						return upstreamtest.FixtureASN(fixtureODoHRelay)
+					}
+					if !tc.extraAddress && addr == fixtureODoHRelay {
+						if tc.literal == "target" {
+							return upstreamtest.FixtureASN(fixtureResolver)
+						}
+						return upstreamtest.FixtureASN(fixtureODoHTarget)
+					}
+					return upstreamtest.FixtureASN(addr)
+				},
+			}, w.cfg)
+			verify(t, e, d)
+			want, code := "relay and resolver share a network", rejectedNetworkOverlap
+			if tc.noTarget {
+				want, code = "network of the resolver is unknown", rejectedNetworkUnknown
+			}
+			eventually(t, want, func() bool { return strings.Contains(odohStatus(e, "t1"), want) })
+			e.mu.Lock()
+			rejected := e.tunnels["t1"].bad["odoh-relay|odoh-target"].reason
+			e.mu.Unlock()
+			if rejected != code || activeODoH(e, "t1") || w.relay.Queries.Load() != 0 {
+				t.Fatalf("rejection %q, active %v, relay queries %d", rejected, activeODoH(e, "t1"), w.relay.Queries.Load())
 			}
 		})
 	}

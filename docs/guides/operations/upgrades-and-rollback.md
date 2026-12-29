@@ -7,6 +7,10 @@ Always upgrade **deliberately** — never use unattended auto-updaters on your h
 ## Before any upgrade
 
 1. **Read the release notes** for breaking changes.
+   - Older releases reject configurations that include a `dnssec` section. Upgrade both nodes of an HA **Pair** together.
+   - Retired fields (`upstream.require_dnssec` and `relays[].asn` / `resolvers[].asn`) are still accepted and ignored on load.
+   - Existing configs without `upstream.backup_max_rtt_ms` or `upstream.odoh_share` automatically use `600` ms (or your stored `max_rtt_ms` if higher) and `50%`.
+   - If the **Lookup Archive** is enabled, the columns `verdict`, `do`, `cd`, `ad`, and `ede` are added automatically.
 2. **Download a one-time portable backup** from **System -> Backups & recovery** (`.bcbak` stored off the Node — never commit it to Git). See [Backups and recovery](backups-and-recovery.md).
 3. **Create a pre-upgrade backup on the Node** using the [console or Bash instructions](backups-and-recovery.md#pre-upgrade-and-scheduled-local-backups).
 4. **Record the version** and keep the old archive or Git revision. Local builds report `dev` by default.
@@ -54,7 +58,7 @@ Once stable images are published to `ghcr.io/ikelos-group/blind-compass`:
    ```
 
 2. Sign in to the console (restarts clear in-memory sessions).
-3. Open **System -> Diagnostics & support** and check all **7 health checks**.
+3. Open **System -> Diagnostics & support**, check all **8 health checks**, and run **Test DNSSEC**.
 4. Confirm a test device resolves an external name through the VPN and a local name (if configured).
 
 ## Rolling back

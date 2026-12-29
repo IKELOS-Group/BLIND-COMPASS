@@ -30,7 +30,7 @@ Prefer to run Compose directly? See [manual installation](docs/guides/install/do
 
 ![A local answer stays on the appliance. An external lookup passes through a VPN exit, relay and resolver.](assets/diagrams/lookup.svg)
 
-Blind Compass checks local zones, filters and cached answers first. For a fresh external answer the default route uses three different operators. The VPN sees your connection, the relay passes on an encrypted lookup and the resolver sees the requested name. Without a verified tunnel, the default configuration refuses fresh external lookups. Local records and eligible cached answers can still work.
+Blind Compass checks local zones, filters unwanted domains and cached answers first. For a fresh external answer the default route uses three hops run by different operators on distinct networks (separate ASNs and `/24` or IPv6 `/48` subnets). The VPN sees your connection, the relay passes on an encrypted lookup and the resolver sees the requested name. Blind Compass validates DNSSEC signatures itself by default instead of trusting the resolver, and rejects forged or broken answers with `SERVFAIL`. Without a verified tunnel and at least one primary route plus a backup or second route from different operators, the default configuration refuses fresh external lookups. Local records and eligible cached answers can still work.
 
 This protects DNS lookups. It does not route your browser traffic through a VPN. Devices with their own encrypted DNS settings may bypass the appliance. Read [what each party can see](docs/guides/getting-started/how-it-works.md).
 
